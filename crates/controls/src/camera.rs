@@ -161,27 +161,6 @@ pub fn register_raw_mouse(hwnd: host::os::Hwnd) -> bool {
     ok
 }
 
-/// Claims the process-wide mouse raw-input registration for the game's window.
-///
-/// Some hosts use `RIDEV_INPUTSINK` on a message-only window. Windows keeps only one raw-input
-/// target per device in a process, so registering the game window here moves `WM_INPUT` back to
-/// the window subclass where truekeys can read it. The host's pad state remains ignored.
-pub fn register_raw_mouse(hwnd: host::os::Hwnd) -> bool {
-    if hwnd.is_null() {
-        return false;
-    }
-    let now = host::sys::now_us();
-    let same = RAW_WINDOW.load(Ordering::Acquire) == hwnd as usize;
-    if same && now.saturating_sub(RAW_CLAIM_US.load(Ordering::Relaxed)) < 1_000_000 {
-        return RAW_REGISTERED.load(Ordering::Acquire);
-    }
-    let ok = host::os::register_raw_mouse(hwnd);
-    RAW_WINDOW.store(hwnd as usize, Ordering::Release);
-    RAW_CLAIM_US.store(now, Ordering::Release);
-    RAW_REGISTERED.store(ok, Ordering::Release);
-    ok
-}
-
 /// Mouse counts since the last call.
 pub fn take() -> (i32, i32) {
     (DX.swap(0, Ordering::Relaxed), DY.swap(0, Ordering::Relaxed))
