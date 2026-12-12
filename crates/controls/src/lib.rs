@@ -37,7 +37,6 @@ mod toast;
 mod dual_input;
 mod ui;
 mod peek;
-mod picker;
 mod weapons;
 #[cfg(not(test))]
 mod srclookup;
@@ -52,7 +51,6 @@ mod radiomenu;
 #[cfg_attr(test, allow(dead_code))]
 mod cable;
 mod confine;
-mod menu_confirm;
 mod native_host;
 mod phone_call;
 #[cfg(not(test))]
@@ -202,12 +200,58 @@ mod game {
         mappings_in(base, hooks::PAD_ONE, id)
     }
 
+    unsafe fn mapping_sources(base: usize, id: usize) -> Vec<u32> {
+        let mut out = Vec::new();
+        for m in mappings(base, id) {
+            let list = ((m + 0x10) as *const usize).read_unaligned();
+            if !ptr_ok(list) {
+                continue;
+            }
+            let count = ((list + 4) as *const u32).read_unaligned() as usize;
+            let entries = ((list + 8) as *const usize).read_unaligned();
+            if count == 0 || count > 8 || !ptr_ok(entries) {
+                continue;
+            }
+            for i in 0..count {
+                out.push(((entries + 12 * i) as *const u32).read_unaligned());
+            }
+        }
+        out
+    }
+
     fn action_active(base: usize, id: usize) -> bool {
         // SAFETY: the title is mapped and mappings() validates the current list.
         unsafe { mappings(base, id) }.into_iter().any(|mapping| crate::peek::r8(mapping + 0x41) == 1)
     }
 
-    const ATM_CONFIRM: (usize, u16, u16) = (0x1A9, 0x0D, 0x20); // GAME_MENU_ACCEPT, Enter -> Space
+    fn menu_input_diagnostic(base: usize, k: &Controls) -> String {
+        const ACTIONS: [(usize, &str); 7] = [
+            (0x18C, "FRONTEND_ACCEPT"),
+            (0x1A9, "GAME_MENU_ACCEPT"),
+            (0x1AB, "GAME_MENU_OPTION"),
+            (0x1AC, "GAME_MENU_EXTRA_OPTION"),
+            (0x25D, "SHOP_BUY"),
+            (0x25E, "SHOP_SELL"),
+            (0x25F, "SHOP_SPECIAL"),
+        ];
+        let key = |name: &str| {
+            k.cfg
+                .keybind
+                .iter()
+                .find(|(action, _)| action == name)
+                .map(|(_, code)| config::key_name(*code))
+                .unwrap_or_else(|| String::from("-"))
+        };
+        let mut out = String::new();
+        for (id, name) in ACTIONS {
+            let active = action_active(base, id);
+            let sources = unsafe { mapping_sources(base, id) };
+            let configured = key(name);
+            let _ = core::fmt::Write::write_fmt(&mut out, format_args!(" {name}{{active={active},key={configured},src={sources:x?}}}"));
+        }
+        out
+    }
+
     const ATM_AMOUNT: [(usize, u16, u16); 2] = [
         (0x1C9, 0x25, 0x41), // GAME_MENU_DECREASE_AMOUNT, Left -> A
         (0x1C8, 0x27, 0x44), // GAME_MENU_INCREASE_AMOUNT, Right -> D
@@ -227,16 +271,6 @@ mod game {
             return Vec::new();
         }
         (0..count).map(|i| ((array + 8 * i) as *const usize).read_unaligned()).filter(|&m| ptr_ok(m)).collect()
-    }
-
-    fn active_file_screen(base: usize) -> Option<crate::menu_confirm::ConfirmScreen> {
-        use crate::menu_confirm::ConfirmScreen;
-        crate::menu::file_picker_screen(base).filter(|screen| {
-            match screen {
-                ConfirmScreen::FileSlots => action_active(base, 0x18C), // FRONTEND_ACCEPT
-                ConfirmScreen::FileDialog => action_active(base, 0x29E), // FEED_MESSAGE_ACCEPT
-            }
-        })
     }
 
     /// Points the action's mappings back at the game's lists (only mappings still holding one of
@@ -340,14 +374,12 @@ mod game {
         /// Held keys that don't open [talk] until they are let go: a mouse button it binds was already
         /// held for the game when they went down.
         talk_shut: Vec<u16>,
-        picker_confirm: crate::picker::Confirm,
         picker_open: bool,
         picker_scan_at: u64,
         key_taps: Vec<(u16, u64, u64)>,
         /// Settings `<` / `>` and slider steps still to press (menu.rs), and when the next may go.
         shop_hints: (bool, bool),
         shop_scan_at: u64,
-        shop_confirm_until: u64,
         lr_queue: i32,
         lr_next: u64,
         /// Keys whose `toggle:` targets are on (the key, those targets), until pressed again or
@@ -489,9 +521,10 @@ mod game {
         menu_ok: bool,
         menu_ptr: (f32, f32),
         pause_probe_at: u64,
-        menu_confirm: crate::menu_confirm::MenuConfirm,
         menu_on: bool,
         menu_dumps: u32,
+        /// Last compact UI/action diagnostic, so menu state changes are logged once.
+        menu_diag_last: String,
         phone_on: bool,
         /// The phone shows and no call is on: the mouse is the phone's.
         phone_browsed: bool,
@@ -1058,11 +1091,19 @@ mod game {
             }
         }
         k.dev.write_watch = k.cfg.write_watch;
+        let base_now = host::hooks::game_base();
         let dumps = crate::menu::dumps();
         if dumps != k.menu_dumps {
             let l = alloc::format!("MENU focus trees written: truekeys-menu-tree-{}..{dumps}.txt", k.menu_dumps + 1);
             k.log.line(&l);
             k.menu_dumps = dumps;
+        }
+        let menu_shape = crate::menu::diagnostic(base_now);
+        let menu_shape = menu_shape.as_deref().unwrap_or("none");
+        let menu_diag = alloc::format!("{menu_shape}{}", menu_input_diagnostic(base_now, k));
+        if menu_diag != k.menu_diag_last {
+            k.log.line(&alloc::format!("MENU DIAG{menu_diag}"));
+            k.menu_diag_last = menu_diag;
         }
         // `log_reads`: which actions the game starts / stops reading (twice a second).
         hooks::learn::set_tracking(hooks::learn::LOG_READS, k.cfg.log_reads);
@@ -1106,7 +1147,6 @@ mod game {
         // own input update drives it. The original is put back when the line goes away or the
         // mod unloads.
         let want: Vec<(usize, u32)> = k.cfg.rebind.iter().filter_map(|(n, v)| k.action_id(n).map(|id| (id, *v))).collect();
-        let base_now = host::hooks::game_base();
         // Undo rebinds no longer wanted.
         let stale: Vec<usize> = k.rebound.keys().copied().filter(|id| !want.iter().any(|(w, _)| w == id)).collect();
         for id in stale {
@@ -1217,7 +1257,7 @@ mod game {
             // Only override the stock keys while the ATM has focus. A custom [native]
             // binding stays in charge, and the same actions retain their keys elsewhere.
             let atm_screen = (!rebind_pending
-                && action_active(base_now, ATM_CONFIRM.0)
+                && action_active(base_now, 0x1A9) // GAME_MENU_ACCEPT
                 && ATM_AMOUNT.iter().all(|&(id, _, _)| action_active(base_now, id)))
                 .then(|| crate::menu::atm_screen(base_now)).flatten();
             let mut remap_atm = |(id, original, replacement)| {
@@ -1227,7 +1267,6 @@ mod game {
                 want.insert(id, replacement);
                 true
             };
-            let atm_confirm = atm_screen.is_some() && remap_atm(ATM_CONFIRM);
             let mut atm_amount = [false; 2];
             if atm_screen == Some(crate::menu::AtmScreen::Amount) {
                 atm_amount = ATM_AMOUNT.map(&mut remap_atm);
@@ -1439,7 +1478,7 @@ mod game {
                 }
                 let is_bound = |(id, _, key)| k.keybound.get(&id).is_some_and(|(vk, lists)| *vk == key && !lists.is_empty());
                 runtime::set_atm_hints(
-                    atm_confirm && is_bound(ATM_CONFIRM),
+                    false,
                     [0, 1].map(|i| atm_amount[i] && is_bound(ATM_AMOUNT[i])),
                 );
                 if changed {
@@ -1946,30 +1985,15 @@ mod game {
             // In this shop context Q reaches the old Tab binding.
             held.retain(|&code| code != 0x09);
         }
-        if !shop_accept || held.contains(&0x0D) {
-            k.shop_confirm_until = 0;
-        } else if space_pressed {
-            k.shop_confirm_until = now + 65;
-        }
-        if now < k.shop_confirm_until && (!crate::menu::shop_open(base) || !shop_accept_active()) {
-            k.shop_confirm_until = 0;
-        }
-        let space = table.0[0x20] & KEY_DOWN != 0;
-        let enter = 0x0D;
         let picker_ready = world && shop_ready && !shop_accept
             && !held.contains(&0xA2); // Left Ctrl cancels by default.
         if !picker_ready {
             k.picker_open = false;
             k.picker_scan_at = 0;
-        } else if now >= k.picker_scan_at || k.picker_confirm.fresh_press(space) {
+        } else if now >= k.picker_scan_at {
             k.picker_open = picker_is_active(base);
             k.picker_scan_at = now + 80;
         }
-        let picker_alias = k.picker_open && k.kb_dev < 32
-            && k.cfg.keybind.iter().any(|(action, code)| action == "GAME_MENU_ACCEPT" && *code == enter);
-        runtime::set_picker_space_hint(picker_alias);
-        let confirm_item = k.picker_confirm.update(space, picker_alias && table.0[usize::from(enter)] & KEY_DOWN == 0,
-            || picker_is_active(base));
         let phone_click = held.contains(&0x01);
         if !phone_here {
             k.phone_accept_until = 0;
@@ -2049,13 +2073,6 @@ mod game {
             k.pause_probe_at = now + 80;
             runtime::set_paused_hint_scan(crate::menu::system_paused(base));
         }
-        let file_confirm = k.menu_confirm.update(now, held.contains(&0x20), || {
-            if focus.is_some() && own_pad && !minigame && !phone_here && !held.contains(&0x0D) {
-                active_file_screen(base)
-            } else {
-                None
-            }
-        });
         let aim = k.cfg.aim_key.is_some_and(|a| held.contains(&a)) && !phone_here;
         let mut chain = k.cfg.chain(state, aim);
         // A key holding the weapon wheel (Tab = pad:LB): the [wheel] section first, no aim layer.
@@ -2166,13 +2183,7 @@ mod game {
         let mut new_presses: Vec<(u16, Vec<Target>)> = Vec::new();
         // Keys the mod presses in the game's input queue this tick.
         let mut virt: Vec<u16> = phone_nav_key.into_iter().collect();
-        if file_confirm || confirm_item {
-            virt.push(enter);
-        }
         let mut weapon_ops: Vec<config::WeaponOp> = Vec::new();
-        if now < k.shop_confirm_until {
-            virt.push(0x0D); // The shop's native Enter key.
-        }
         if shop_tabs && held.contains(&0x51) {
             virt.push(0x7C); // The native previous-tab slot (F13).
         }
@@ -3444,13 +3455,11 @@ mod game {
                 dual_input: Default::default(),
                 dual_input_drove_release: false,
                 talk_shut: Vec::new(),
-                picker_confirm: Default::default(),
                 picker_open: false,
                 picker_scan_at: 0,
                 key_taps: Vec::new(),
                 shop_hints: (false, false),
                 shop_scan_at: 0,
-                shop_confirm_until: 0,
                 lr_queue: 0,
                 lr_next: 0,
                 toggled: Vec::new(),
@@ -3532,9 +3541,9 @@ mod game {
                 menu_ok,
                 menu_ptr: (0.5, 0.5),
                 pause_probe_at: 0,
-                menu_confirm: crate::menu_confirm::MenuConfirm::default(),
                 menu_on: false,
                 menu_dumps: 0,
+                menu_diag_last: String::new(),
                 phone_on: false,
                 phone_browsed: false,
                 phone_call: Default::default(),
@@ -3633,11 +3642,6 @@ mod game {
             crate::menu::pause_menu_open(base)
         }
 
-        // Called from the hint resolver, which can run before the input mappings activate.
-        pub fn file_hint_action(base: usize) -> Option<&'static str> {
-            crate::menu::file_picker_screen(base).map(|screen| screen.file_hint_action())
-        }
-
         static ATM_HINTS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
         pub(crate) fn set_atm_hints(confirm: bool, amount: [bool; 2]) {
@@ -3649,15 +3653,6 @@ mod game {
             (hints & 1 != 0, [hints & 2 != 0, hints & 4 != 0])
         }
 
-        static PICKER_SPACE_HINT: AtomicBool = AtomicBool::new(false);
-
-        pub(crate) fn set_picker_space_hint(open: bool) {
-            PICKER_SPACE_HINT.store(open, Ordering::Relaxed);
-        }
-
-        pub fn picker_space_hint() -> bool {
-            PICKER_SPACE_HINT.load(Ordering::Relaxed)
-        }
         /// The `layer:` sections on now, as name hashes (for the keycaps: glyphs.rs).
         static LAYERS: [core::sync::atomic::AtomicU32; 8] = [const { core::sync::atomic::AtomicU32::new(0) }; 8];
 
