@@ -2615,8 +2615,11 @@ mod game {
             k.mg_ptr = (x, y);
             // Stick axes: right is +, down is + (as the mouse).
             if meditation {
-                values.insert(crate::meditation::RIGHT_X, x);
-                values.insert(crate::meditation::RIGHT_Y, y);
+                // Keep optional native I/J/K/L bindings additive: the mouse remains usable, and
+                // a keyboard fallback is not erased when the meditation detector is active.
+                for (id, v) in [(crate::meditation::RIGHT_X, x), (crate::meditation::RIGHT_Y, y)] {
+                    *values.entry(id).or_insert(0.0) += v;
+                }
             } else {
                 for (id, v) in mg_ids[2..].iter().zip([x, y, x, y, x, y]) {
                     let Some(id) = *id else { continue };
