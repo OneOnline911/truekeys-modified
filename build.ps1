@@ -12,6 +12,7 @@ function Invoke-Step {
 Push-Location $PSScriptRoot
 try {
     Invoke-Step "cargo build --release -p truekeys-runtime --features standin --target-dir target/standin"
+    Invoke-Step "cargo build --release -p truekeys-runtime --features pengvin --target-dir target/pengvin"
     Invoke-Step "python3 tools/build_icon_library.py"
 
     Push-Location "installer"

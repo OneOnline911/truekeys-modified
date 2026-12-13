@@ -148,6 +148,9 @@ mod window {
 
     /// The step wants the cursor out (a menu, `[mouse] menu_cursor`).
     pub static WANT_OUT: AtomicBool = AtomicBool::new(false);
+    /// The game is in play (not a menu or the map): no cursor over the picture. Hosts with a mouse
+    /// look of their own hide it anyway; VODKA with its keyboard mode off doesn't.
+    pub static PLAY: AtomicBool = AtomicBool::new(false);
     /// `[mouse] confine_cursor`.
     pub static CONFINE: AtomicBool = AtomicBool::new(true);
 
@@ -174,7 +177,12 @@ mod window {
     const HTCLIENT: isize = 1;
 
     pub fn key_down(vk: u16) -> bool {
-        let down = os::async_key_down(i32::from(vk));
+        key_down_or(vk, false)
+    }
+
+    /// [`key_down`], or `pressed`: a press since the last step that was let go again before it.
+    pub fn key_down_or(vk: u16, pressed: bool) -> bool {
+        let down = os::async_key_down(i32::from(vk)) || pressed;
         if crate::config::is_mouse_button(vk) { FOCUS.lock().button(vk, down) } else { down }
     }
 
@@ -238,6 +246,22 @@ mod window {
         }
     }
 
+    /// `WM_SETCURSOR` over the game's picture: the arrow while a menu wants it out, none in play.
+    /// `true`: handled (the window procedure returns 1).
+    pub fn set_cursor(hwnd: Hwnd, lparam: isize) -> bool {
+        if lparam & 0xFFFF != HTCLIENT {
+            return false;
+        }
+        if WANT_OUT.load(Relaxed) {
+            os::cursor_arrow();
+        } else if PLAY.load(Relaxed) && !FRAME.load(Relaxed) && os::in_front(hwnd) {
+            os::cursor_none();
+        } else {
+            return false;
+        }
+        true
+    }
+
     /// After it: whatever the host did to the clip is put right at once.
     pub fn after(hwnd: Hwnd, msg: u32) {
         if msg != WM_INPUT {
@@ -262,6 +286,9 @@ mod window {
             // The menu closed: hidden again, and pinned to the centre if the host had it there.
             let pin = STATE.lock().take_pin();
             os::cursor_back(hwnd, pin);
+            if PLAY.load(Relaxed) {
+                os::cursor_none();
+            }
         }
         let Some(client) = os::client_on_screen(hwnd) else { return };
         if FRAME.load(Relaxed) {
@@ -297,6 +324,8 @@ mod window {
         // Shown once per menu, and again when the host pinned (and hid) it meanwhile.
         if want && (!OUT.swap(true, Relaxed) || unpins) {
             os::cursor_show();
+            // Not only at the next mouse move: the arrow may have been taken away in play.
+            os::cursor_arrow();
         }
     }
 }

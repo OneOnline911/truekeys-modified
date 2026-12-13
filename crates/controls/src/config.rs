@@ -199,6 +199,9 @@ pub struct Config {
     pub pressure_counts: f32,
     /// Show the game's toast about the pressure key on each load into the world (toast.rs).
     pub pressure_note: bool,
+    /// The game runs under VODKA (set by the installer's VODKA option): its own keyboard and
+    /// mouse mode is switched off in the bindings file it uses (vodka.rs).
+    pub vodka: bool,
     /// Actions whose analog value the meter scales whatever presses them (native keys too).
     /// `*level` targets use the meter as their value already.
     pub pressure_actions: Vec<String>,
@@ -241,7 +244,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { sections: Vec::new(), aim_key: None, tap_ms: 120, wheel_ms: 120, wheel_gap_ms: 130, host_pad_ignored: true, log_reads: false, pressure_key: Some(0xA4), pressure_counts: 500.0, pressure_note: true, pressure_actions: Vec::new(), map_pan_speed: 600.0, map_cursor_speed: 1.0, map_click_slop: 30, write_watch: false, map_drag_invert: false, map_wheel_invert: false, write_actions: Vec::new(), snap_action: None, caller_action: None, watch_action: None, scan_action: None, rebind: Vec::new(), memscan_action: None, rebind_copy: Vec::new(), native_actions: Vec::new(), keybind: Vec::new(), kinds: Vec::new(), mouse: Mouse::default() }
+        Config { sections: Vec::new(), aim_key: None, tap_ms: 120, wheel_ms: 120, wheel_gap_ms: 130, host_pad_ignored: true, log_reads: false, pressure_key: Some(0xA4), pressure_counts: 500.0, pressure_note: true, vodka: false, pressure_actions: Vec::new(), map_pan_speed: 600.0, map_cursor_speed: 1.0, map_click_slop: 30, write_watch: false, map_drag_invert: false, map_wheel_invert: false, write_actions: Vec::new(), snap_action: None, caller_action: None, watch_action: None, scan_action: None, rebind: Vec::new(), memscan_action: None, rebind_copy: Vec::new(), native_actions: Vec::new(), keybind: Vec::new(), kinds: Vec::new(), mouse: Mouse::default() }
     }
 }
 
@@ -631,6 +634,13 @@ impl Config {
                     _ => return Err(alloc::format!("pressure_note: expected on or off, not {value}")),
                 }
             }
+            "vodka" => {
+                self.vodka = match value.to_ascii_lowercase().as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(alloc::format!("vodka: expected on or off, not {value}")),
+                }
+            }
             "pressure_actions" => {
                 self.pressure_actions = value
                     .split(|c: char| c.is_whitespace() || c == ',')
@@ -1004,6 +1014,8 @@ WheelUp = SNIPER_ZOOM_IN_SECONDARY
         assert_eq!(c.pressure_actions, ["SCRIPT_RT", "SCRIPT_LT"]);
         assert!(c.pressure_note, "on unless the file says otherwise");
         assert!(!Config::parse("[options]\npressure_note = off\n").0.pressure_note);
+        assert!(!c.vodka, "off unless the installer's VODKA option set it");
+        assert!(Config::parse("[options]\nvodka = on\n").0.vodka);
         let (c, _) = Config::parse("[options]\npressure_key =\n");
         assert_eq!(c.pressure_key, None);
         let (_, notes) = Config::parse("[options]\npressure_counts = 0\n");
@@ -1125,10 +1137,23 @@ WheelUp = SNIPER_ZOOM_IN_SECONDARY
         assert_eq!(shoulder, [key("F16")]);
         // The zoom only takes a native key: the wheel presses it, and no other key has it (#22).
         for (wheel, spare, action) in [("WheelUp", "F17", "SNIPER_ZOOM_IN_SECONDARY"), ("WheelDown", "F18", "SNIPER_ZOOM_OUT_SECONDARY")] {
-            assert_eq!(what(&chain, wheel), [What::Key(key(spare))]);
+            assert_eq!(what(&chain, wheel)[0], What::Key(key(spare)));
             let on: Vec<u16> = c.keybind.iter().filter(|(a, _)| a == action).map(|&(_, k)| k).collect();
             assert_eq!(on, [key(spare)]);
         }
+        // Aim down the sight: its own native key, pressed by V and the wheel up while aiming; Shift
+        // is sprint only, so sprint starts while aiming. V's camera view is a spare key, so V while
+        // aiming doesn't switch the camera too.
+        let on = |action: &str| -> Vec<u16> { c.keybind.iter().filter(|(a, _)| a == action).map(|&(_, k)| k).collect() };
+        assert_eq!(on("ACCURATE_AIM"), [key("F19")]);
+        assert_eq!(on("NEXT_CAMERA"), [key("F20")]);
+        assert_eq!(on("SPRINT"), [key("LShift")]);
+        assert_eq!(what(&chain, "V"), [What::Key(key("F19"))]);
+        let up = c.lookup(&chain, key("WheelUp")).unwrap();
+        assert!(up.iter().any(|t| t.tap && t.what == What::Key(key("F19"))));
+        assert_eq!(what(&chain, "LShift"), []);
+        let (foot, _) = c.with_held_layers(c.chain("foot", false), &[], &[]);
+        assert_eq!(what(&foot, "V"), [What::Key(key("F20"))]);
     }
 
     #[test]
@@ -1154,36 +1179,6 @@ WheelUp = SNIPER_ZOOM_IN_SECONDARY
         }
     }
     
-    #[test]
-    fn dpad_holds_have_both_halves() {
-        // N (PHONE) also presses Up (the D-pad up's hold: Waypoint app); Down (the D-pad down's
-        // hold: nearby locations) also presses Z (SELECT_RADAR_MODE), on foot and in a car.
-        let (c, _) = Config::parse(include_str!("../../../config/truekeys.ini"));
-        for state in ["foot", "car"] {
-            let chain = c.chain(state, false);
-            let n = c.lookup(&chain, key_code("N").unwrap()).expect("N");
-            assert!(n.iter().any(|t| matches!(t.what, What::Key(0x26))), "{state}: N -> key:Up");
-            let down = c.lookup(&chain, key_code("Down").unwrap()).expect("Down");
-            assert!(down.iter().any(|t| matches!(t.what, What::Key(k) if Some(k) == key_code("Z"))), "{state}: Down -> key:Z");
-        }
-        // Flying keeps the arrows as pitch / roll.
-        let heli = c.chain("heli", false);
-        assert!(!c.lookup(&heli, key_code("Down").unwrap()).unwrap().iter().any(|t| matches!(t.what, What::Key(_))));
-    }
-
-    #[test]
-    fn r_also_melees_on_foot() {
-        // Doors: left click's ATTACK stops the kick, so R sends the melee actions too (on foot and
-        // aiming, which falls through to [foot]); vehicles keep R as it was.
-        let (c, _) = Config::parse(include_str!("../../../config/truekeys.ini"));
-        let r = key_code("R").unwrap();
-        for aim in [false, true] {
-            let t = c.lookup(&c.chain("foot", aim), r).expect("R on foot");
-            assert!(t.iter().any(|t| matches!(&t.what, What::Action(n, _, _) if n == "MELEE_ATTACK_HOLD_ON")));
-        }
-        assert!(c.lookup(&c.chain("car", false), r).is_none());
-    }
-
     #[test]
     fn dpad_holds_have_both_halves() {
         // The phone and the radar: tap and hold on one key each, natively (the holds' hidden

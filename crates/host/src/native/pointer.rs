@@ -79,6 +79,10 @@ fn button(bit: u32, down: bool) {
     EVENTS.fetch_add(1, Relaxed);
     if down {
         BUTTONS.fetch_or(1 << bit, Relaxed);
+        if FOCUS.load(Relaxed) {
+            // Windows' key code for the bit (button_down's table, the other way round).
+            crate::os::note_press([1, 2, 4, 5, 6].get(bit as usize).copied().unwrap_or(0));
+        }
     } else {
         BUTTONS.fetch_and(!(1 << bit), Relaxed);
     }

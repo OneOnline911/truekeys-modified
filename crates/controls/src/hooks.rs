@@ -289,6 +289,10 @@ unsafe fn row(count: u32, rows: *const Row, index: u32, state: *const u8, counte
     }
     minigame_seen(state as usize);
     if core::ptr::eq(counter, &READ_NOW) {
+        // The step, when the pad update doesn't run it (a cheap count first: reads are many).
+        if READS_SKIPPED.fetch_add(1, Ordering::Relaxed) % 64 == 0 {
+            fallback_frame();
+        }
         let tracking = learn::READ_TRACKING.load(Ordering::Relaxed);
         if tracking != 0 {
             learn::read(state as usize, tracking);
@@ -649,12 +653,103 @@ unsafe extern "system" fn write_left_stick(device: *mut u8, x: f32, y: f32) {
     w(device, x, y);
 }
 
-/// The mod's per-frame step, run from the pad update (once per game frame, on the game's input
-/// thread) before the right stick is written.
+/// The mod's per-frame step. It runs right after the game's input update ([`input_update`]): once
+/// per game frame, on every host, before the game's code reads this frame's actions. The game
+/// keeps each action's value now and last frame, and a press is "just pressed" for the one frame
+/// where they differ, so the step has to run exactly once per frame: run less often, a press stays
+/// "just pressed" for several frames (a crouch or a tab toggled twice: no effect); more often, the
+/// game misses it.
+///
+/// It used to run from the pad update, which the game calls from inside the input update only when
+/// a pad is there: larp has a stand-in pad, but PengVIn, dilih and VODKA with its keyboard mode
+/// off have none, so the step fell back to the slower, irregular paths below (2 to 75 steps a
+/// second instead of one a frame) and taps and clicks went missing on some machines and not on
+/// others. The pad update and the fallbacks still run it when the input update's hook can't go in.
 static FRAME_HOOK: AtomicUsize = AtomicUsize::new(0);
 
 pub fn set_frame_hook(f: Option<fn()>) {
     FRAME_HOOK.store(f.map_or(0, |f| f as usize), Ordering::Release);
+}
+
+/// The game's input update (it polls the devices, the pad update among them, moves the input clock
+/// and takes the queued key events) and its one call, from the game's update.
+const INPUT_UPDATE: u32 = 0x041C_B8E0;
+const INPUT_UPDATE_CALL: u32 = 0x0223_303A;
+
+/// When the input update last ran the step (µs).
+static INPUT_STEP_US: AtomicU64 = AtomicU64::new(0);
+/// Steps per source since the last report: the input update, the pad update.
+pub static INPUT_STEPS: AtomicU32 = AtomicU32::new(0);
+pub static PAD_STEPS: AtomicU32 = AtomicU32::new(0);
+
+fn run_step(hook: usize) {
+    // SAFETY: FRAME_HOOK only ever holds a `fn()` (set_frame_hook).
+    let f: fn() = unsafe { core::mem::transmute(hook) };
+    f();
+}
+
+/// Whether the input update ran the step lately (then nothing else does).
+fn input_driven(now: u64) -> bool {
+    now.saturating_sub(INPUT_STEP_US.load(Ordering::Relaxed)) < PAD_QUIET_US
+}
+
+unsafe extern "system" fn input_update() {
+    let base = BASE.load(Ordering::Relaxed);
+    let update: unsafe extern "system" fn() = core::mem::transmute(base + INPUT_UPDATE as usize);
+    update();
+    let hook = FRAME_HOOK.load(Ordering::Acquire);
+    if hook != 0 {
+        INPUT_STEP_US.store(host::sys::now_us(), Ordering::Relaxed);
+        INPUT_STEPS.fetch_add(1, Ordering::Relaxed);
+        run_step(hook);
+    }
+}
+
+/// When the pad update last ran the step (µs), and when a fallback last did instead.
+static PAD_STEP_US: AtomicU64 = AtomicU64::new(0);
+static FALLBACK_STEP_US: AtomicU64 = AtomicU64::new(0);
+/// Steps the fallbacks ran since the last report.
+pub static FALLBACK_STEPS: AtomicU32 = AtomicU32::new(0);
+/// Action reads since the last time check (they come by the thousand a frame).
+static READS_SKIPPED: AtomicU32 = AtomicU32::new(0);
+/// Without a pad update this long, a fallback runs the step.
+const PAD_QUIET_US: u64 = 250_000;
+/// The game frame the fallback last stepped in (camera::frame).
+static FALLBACK_GAME_FRAME: AtomicU32 = AtomicU32::new(0);
+/// Should the game's frame number stop moving, the fallback still steps this often.
+const FALLBACK_STALL_US: u64 = 100_000;
+
+/// The pad update the step hangs on isn't always called: on PengVIn, loaded into the world, the
+/// game can skip it for a whole session (no keys, no mouse; a menu sometimes brings it back).
+/// While it is quiet, code the game runs every frame runs the step instead: the gameplay camera's
+/// look input (camera.rs) and the game's action reads (menus too: with the step stopped in the
+/// pause menu, the Esc that opened it stayed pressed as the menu's back and closed it at once).
+///
+/// One step per game frame at most: each step moves the actions' "now" into "previous", so a
+/// second step inside one frame made a new press read as already held and the game missed it
+/// (clicks and taps that worked only now and then).
+pub fn fallback_frame() {
+    let hook = FRAME_HOOK.load(Ordering::Acquire);
+    if hook == 0 {
+        return;
+    }
+    let now = host::sys::now_us();
+    if input_driven(now) || now.saturating_sub(PAD_STEP_US.load(Ordering::Relaxed)) < PAD_QUIET_US {
+        return;
+    }
+    // SAFETY: BASE is the mapped supported image (set before the hooks go in).
+    let frame = unsafe { crate::camera::frame(BASE.load(Ordering::Relaxed)) };
+    let since = now.saturating_sub(FALLBACK_STEP_US.load(Ordering::Relaxed));
+    // Only one caller takes this frame (the camera and the reads can be on different threads).
+    let last = FALLBACK_GAME_FRAME.load(Ordering::Relaxed);
+    if last == frame && since < FALLBACK_STALL_US
+        || FALLBACK_GAME_FRAME.compare_exchange(last, frame, Ordering::AcqRel, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    FALLBACK_STEP_US.store(now, Ordering::Relaxed);
+    FALLBACK_STEPS.fetch_add(1, Ordering::Relaxed);
+    run_step(hook);
 }
 
 /// Right stick set by the mod (the weapon wheel's mouse pointer); used instead of the pad's.
@@ -675,9 +770,11 @@ pub fn set_right_stick(stick: Option<(f32, f32)>) {
 
 unsafe extern "system" fn write_right_stick(device: *mut u8, x: f32, y: f32) {
     let hook = FRAME_HOOK.load(Ordering::Acquire);
-    if hook != 0 {
-        let f: fn() = core::mem::transmute(hook);
-        f();
+    let now = host::sys::now_us();
+    if hook != 0 && !input_driven(now) {
+        PAD_STEP_US.store(now, Ordering::Relaxed);
+        PAD_STEPS.fetch_add(1, Ordering::Relaxed);
+        run_step(hook);
     }
     let base = BASE.load(Ordering::Relaxed);
     let (x, y) = if RSTICK.load(Ordering::Relaxed) != 0 {
@@ -737,6 +834,8 @@ pub struct Installed {
     pub rows: bool,
     pub digital: bool,
     pub pad: bool,
+    /// The step after the game's input update ([`FRAME_HOOK`]).
+    pub input: bool,
 }
 
 fn status(r: Result<HookStatus, String>) -> Result<(), String> {
@@ -766,6 +865,11 @@ pub fn install(base: usize, size: usize, notes: &mut alloc::vec::Vec<String>) ->
         match status(redirect_with_tail_jumps(base, size, &pad_sites(), &[])) {
             Ok(()) => done.pad = true,
             Err(e) => notes.push(alloc::format!("pad hooks (pad: targets, menu hold): {e}")),
+        }
+        let input = [CallSite { call_rva: INPUT_UPDATE_CALL, original_rva: INPUT_UPDATE, replacement: input_update as *const c_void }];
+        match status(redirect_with_tail_jumps(base, size, &input, &[])) {
+            Ok(()) => done.input = true,
+            Err(e) => notes.push(alloc::format!("input update hook (the per-frame step falls back to the pad update): {e}")),
         }
     }
     done

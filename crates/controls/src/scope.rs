@@ -30,6 +30,11 @@ impl Zoom {
         }
         (now < self.until).then_some(self.inward)
     }
+
+    /// Moves what is still to come `ms` later (the zoom waits while another key taps first).
+    pub fn delay(&mut self, ms: u64) {
+        self.until += ms;
+    }
 }
 
 #[cfg(test)]
@@ -68,5 +73,14 @@ mod tests {
         let mut z = Zoom::default();
         assert_eq!(z.step(1000, 30, 120), Some(true));
         assert_eq!(z.step(1030, 0, 120), None);
+    }
+
+    #[test]
+    fn a_delay_keeps_the_whole_zoom() {
+        let mut z = Zoom::default();
+        assert_eq!(z.step(1000, 120, 120), Some(true));
+        z.delay(100);
+        assert_eq!(z.step(1219, 0, 120), Some(true));
+        assert_eq!(z.step(1220, 0, 120), None);
     }
 }

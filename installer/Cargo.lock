@@ -2912,7 +2912,7 @@ dependencies = [
 
 [[package]]
 name = "truekeys-installer"
-version = "0.4.0"
+version = "0.4.4"
 dependencies = [
  "eframe",
  "embed-resource",

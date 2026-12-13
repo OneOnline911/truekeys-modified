@@ -18,7 +18,6 @@ extern crate alloc;
 #[cfg(not(test))]
 extern crate truekeys_host as host;
 
-#[cfg(not(test))]
 mod camera;
 #[cfg_attr(test, allow(dead_code))]
 mod config;
@@ -56,6 +55,8 @@ mod phone_call;
 #[cfg(not(test))]
 mod phone_hud;
 mod phone_navigation;
+#[cfg_attr(test, allow(dead_code))]
+mod vodka;
 /// The native mouse look's call sites are redirected (camera.rs).
 #[cfg(not(test))]
 static LOOK_HOOKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -273,6 +274,13 @@ mod game {
         (0..count).map(|i| ((array + 8 * i) as *const usize).read_unaligned()).filter(|&m| ptr_ok(m)).collect()
     }
 
+    /// Whether the player's mapper has the device attached. The mapper holds 8 device slots
+    /// (0x30 bytes each, from mapper+0x2530), the device id byte at +0x28 (0xFF: empty); read
+    /// from the game's attach / detach (0x1441C9310 / 0x1441C9760).
+    unsafe fn mapper_has_device(mapper: usize, dev: u8) -> bool {
+        (0..8).any(|i| ((mapper + 0x2558 + 0x30 * i) as *const u8).read_volatile() == dev)
+    }
+
     /// Points the action's mappings back at the game's lists (only mappings still holding one of
     /// the mod's lists). Returns whether anything changed.
     unsafe fn restore_lists(base: usize, id: usize, lists: &[(usize, usize)]) -> bool {
@@ -347,7 +355,10 @@ mod game {
     }
 
     struct Controls {
-        kb_attached: bool,
+        /// The host's mouse keys were filtered from the keyboard device (once, at the first attach).
+        kb_filtered: bool,
+        /// "Keyboard device not registered" was logged.
+        kb_unregistered_logged: bool,
         /// The game's whole binding table was written to truekeys-bindings-dump.tsv (once per load).
         binds_dumped: bool,
         /// Native keys: action id -> (key, [(the mod's list, the game's list it replaced)]).
@@ -402,6 +413,10 @@ mod game {
         world: bool,
         /// The trigger pressure note on loading into the world (toast.rs).
         pressure_note: crate::toast::Notice,
+        /// VODKA's keyboard mode was switched off this start: the note asking for a restart.
+        vodka_note: Option<crate::toast::Notice>,
+        /// Until when the help box shows a note of ours (another waits: one box).
+        note_until: u64,
         /// The pressure key's tap / hold state (meter.rs).
         pressure_toggle: crate::meter::Toggle,
         /// Held trigger buttons are being let go for the game (meter at zero, or a rep's turn).
@@ -466,9 +481,11 @@ mod game {
         fishing_phase: crate::fishing::FishingPhase,
         fishing_fast: bool,
         wheel_queue: i32,
-        /// The wheel zooming a scope (scope.rs), and whether it was last tick.
+        /// The wheel zooming a scope (scope.rs), and which way it was last tick (Some(in?)).
         scope_zoom: crate::scope::Zoom,
-        scope_zooming: bool,
+        scope_zooming: Option<bool>,
+        /// The zoom key waits until then (a wheel tap goes first).
+        zoom_after: u64,
         /// The radio menu's section was on last tick.
         radio_was: bool,
         /// pool.rs: the cue ball is being placed; the shot's view; "adjust cue" in it and the mouse
@@ -500,7 +517,7 @@ mod game {
         diag_at: u64,
         /// Zoomed-aim slow-down from the field of view (set by the slow tick, which has the game).
         zoom: f32,
-        /// The per-frame step runs from the game's pad update.
+        /// The per-frame step runs from the game (its input update, or its pad update).
         frame_driven: bool,
         frame_steps: u32,
         last_frame_step: u64,
@@ -557,7 +574,7 @@ mod game {
 
     // --- The state, shared by the per-frame step and the slow work ----------------------------
 
-    /// The state, behind a try-lock: the per-frame step (from the game's pad update, see
+    /// The state, behind a try-lock: the per-frame step (from the game's input update, see
     /// [`hooks::set_frame_hook`]) skips a frame rather than wait; the slow paths (start-up,
     /// unload) wait.
     struct Shared {
@@ -616,15 +633,21 @@ mod game {
 
     unsafe extern "system" fn wheel_wndproc(hwnd: host::os::Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
         // The cursor: kept in the window, out while a menu is up, back when it closes (confine.rs);
-        // the arrow over the game's picture.
+        // over the game's picture the arrow in a menu, and none in play.
         crate::confine::before(hwnd, msg, wparam, lparam);
-        if msg == host::os::WM_SETCURSOR && lparam & 0xFFFF == 1 && crate::confine::WANT_OUT.load(Ordering::Relaxed) {
+        if msg == host::os::WM_SETCURSOR && crate::confine::set_cursor(hwnd, lparam) {
             crate::confine::after(hwnd, msg);
-            host::os::cursor_arrow();
             return 1;
         }
+        if msg == host::os::WM_ACTIVATE {
+            camera::set_focused((wparam & 0xFFFF) != 0);
+        } else if msg == host::os::WM_SETFOCUS {
+            camera::set_focused(true);
+        } else if msg == host::os::WM_KILLFOCUS {
+            camera::set_focused(false);
+        }
         if msg == camera::WM_INPUT {
-            camera::on_raw_input(lparam);
+            camera::on_main_window_raw_input(lparam);
         }
         // Alt let go on its own opens the window's system menu, which stops the game until Esc:
         // not while Alt is the pressure key.
@@ -1197,7 +1220,10 @@ mod game {
         };
         // KEYBIND (native keyboard). The game has a keyboard device (0x149AB1BC0) that it polls
         // but never attaches to the player's controls, and no action has a key in its bindings.
-        // The mod attaches the device once (0x041C9310) and gives each action in [native] its own
+        // The mod attaches the device (0x041C9310), and again whenever the game takes it off: a
+        // change of the active user (0x142232BB0) detaches devices and attaches the user's (on
+        // VODKA the first step comes before the start screen has its user, and the keyboard was
+        // dropped for good: issue 90). It gives each action in [native] its own
         // source list holding the key (source category 0x0000 = keyboard, the VK code), then
         // marks the routing for rebuild (0x01BA5250); the game drives the action from then on.
         //
@@ -1277,24 +1303,34 @@ mod game {
             // objects; every pointer is checked before it is followed, and a mapping is only
             // touched while it is in its action's current mapping array.
             unsafe {
-                if !want.is_empty() && !k.kb_attached {
+                if !want.is_empty() {
                     let get_id: unsafe extern "system" fn(usize) -> u8 = core::mem::transmute(base_now + GET_DEVICE_ID);
                     let dev = get_id(base_now + KEYBOARD_DEVICE);
-                    if dev < 32 {
+                    if dev < 32 && !mapper_has_device(base_now + MAPPER, dev) {
                         let attach: unsafe extern "system" fn(u8) = core::mem::transmute(base_now + ATTACH_DEVICE);
                         attach(dev);
+                        let again = k.kb_dev < 32;
                         k.kb_dev = dev;
-                        if host::native::on() {
+                        if !k.kb_filtered && host::native::on() {
                             let l = match crate::native_host::filter_keys(base_now + KEYBOARD_DEVICE, base_now + MAPPER, base_now + 0x041C_94D0) {
                                 Ok(()) => String::from("KEYBIND the host's mouse keys (F13-F19) are kept from the game"),
                                 Err(e) => alloc::format!("KEYBIND WARNING: the host's mouse keys (F13-F19) reach the game ({e})"),
                             };
                             k.log.line(&l);
                         }
+                        k.kb_filtered = true;
+                        changed = true;
+                        let l = if again {
+                            alloc::format!("KEYBIND keyboard device id {dev} attached again (the game had taken it off the player's mapper)")
+                        } else {
+                            alloc::format!("KEYBIND keyboard device id {dev} attached to the player's mapper")
+                        };
+                        k.log.line(&l);
+                    } else if dev >= 32 && !k.kb_unregistered_logged {
+                        k.kb_unregistered_logged = true;
+                        let l = alloc::format!("KEYBIND keyboard device id {dev}: not registered yet, not attached (tried again each frame)");
+                        k.log.line(&l);
                     }
-                    k.kb_attached = true;
-                    let l = alloc::format!("KEYBIND keyboard device id {dev} {}", if dev < 32 { "attached to the player's mapper" } else { "not registered: not attached" });
-                    k.log.line(&l);
                 }
                 // Undo actions no longer wanted, or whose key changed.
                 let stale: Vec<usize> = k
@@ -1634,16 +1670,26 @@ mod game {
         }
 
 
-        // The per-frame step: if the pad update stopped calling it for a second, run it from here.
+        // The per-frame step: if the game stopped calling it for a second, run it from here.
         let stalled = k.frame_driven && now.saturating_sub(k.last_frame_step) > 1000 && k.last_frame_step != 0;
         if !k.frame_driven || stalled {
             tick(k);
         }
         if now >= k.frame_report_at + 5000 {
+            let fallback = hooks::FALLBACK_STEPS.swap(0, Ordering::Relaxed);
+            let input = hooks::INPUT_STEPS.swap(0, Ordering::Relaxed);
+            let pad = hooks::PAD_STEPS.swap(0, Ordering::Relaxed);
+            let mut from = Vec::new();
+            for (n, what) in [(input, "the input update"), (pad, "the pad update"), (fallback, "the camera / action reads")] {
+                if n > 0 {
+                    from.push(alloc::format!("{n} from {what}"));
+                }
+            }
             let l = alloc::format!(
-                "FRAME {} per-frame steps in the last {} ms{}",
+                "FRAME {} per-frame steps in the last {} ms{}{}",
                 k.frame_steps,
                 now.saturating_sub(k.frame_report_at),
+                if from.is_empty() { String::new() } else { alloc::format!(" ({})", from.join(", ")) },
                 if stalled { " (stalled: running from the slow work)" } else { "" }
             );
             k.log.line(&l);
@@ -1667,6 +1713,7 @@ mod game {
             native_mouse(k, now);
         }
         let focus = host::os::focused_window();
+        camera::set_focused(focus.is_some());
         if let Some(h) = focus.filter(|_| !host::native::on()) {
             hook_wheel(h);
             if HOOKED_HWND.load(Ordering::Acquire) != 0 {
@@ -1705,12 +1752,14 @@ mod game {
                 }
             }
         }
+        // Clicks shorter than the time between two steps: down for this step all the same.
+        let presses = host::os::take_presses();
         let mut held: Vec<u16> = Vec::new();
         for &code in &k.keys {
             let down = match code {
                 config::WHEEL_UP => now < k.wheel_until[0],
                 config::WHEEL_DOWN => now < k.wheel_until[1],
-                c if config::is_mouse_button(c) => focus.is_some() && crate::confine::key_down(c),
+                c if config::is_mouse_button(c) => focus.is_some() && crate::confine::key_down_or(c, c < 32 && presses >> c & 1 != 0),
                 // Extended keys: also as the OS has them (some hosts give the game their scan codes
                 // without the 0xE0, so the game's table has them as numpad keys).
                 c @ (0x21..=0x28 | 0x2D | 0x2E) => {
@@ -1740,7 +1789,23 @@ mod game {
             k.world = world;
             k.log.line(if world { "WORLD loaded: there is a player character" } else { "WORLD gone (loading)" });
         }
-        if k.pressure_note.due(world, state != "menu", now) && k.cfg.pressure_note {
+        let vodka_due = k.vodka_note.as_mut().is_some_and(|n| n.due(world, state != "menu", now));
+        if let (true, Some(note)) = (vodka_due, k.vodka_note.as_mut()) {
+            // SAFETY: as for the pressure note below.
+            match unsafe { crate::toast::post(base, crate::vodka::RESTART_NOTE) } {
+                Ok(true) => {
+                    note.done();
+                    k.note_until = now + crate::toast::SHOW_MS;
+                    k.log.line(&alloc::format!("TOAST shown: {}", crate::vodka::RESTART_NOTE));
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    note.done();
+                    k.log.line(&alloc::format!("TOAST not shown: {e}"));
+                }
+            }
+        }
+        if now >= k.note_until && k.pressure_note.due(world, state != "menu", now) && k.cfg.pressure_note {
             if let Some(key) = k.cfg.pressure_key {
                 let text = crate::toast::text(&config::key_name(key));
                 // SAFETY: the supported image is mapped at `base`; this is the per-frame step.
@@ -2084,6 +2149,7 @@ mod game {
             chain = k.cfg.with_wheel(k.cfg.chain(state, false));
             k.wheel_key_ms = now;
         }
+        runtime::set_wheel_open(wheel_key);
         let aim = aim && !wheel_key;
         // `layer:` sections: from toggles that are on, then from held keys.
         let mut layers: Vec<String> = Vec::new();
@@ -2205,7 +2271,7 @@ mod game {
                 _ => None,
             })
         });
-        let mut zooming = false;
+        let mut zooming = None;
         if let ([Some(zoom_in), Some(zoom_out)], false) = (zoom_keys, phone_here) {
             held.retain(|&code| !matches!(code, config::WHEEL_UP | config::WHEEL_DOWN));
             k.wheel_queue = 0;
@@ -2213,10 +2279,29 @@ mod game {
             k.wheel_next = 0;
             let delta = if focus.is_some() { wheel_delta } else { 0 };
             if let Some(inward) = k.scope_zoom.step(now, delta, k.cfg.wheel_ms) {
-                zooming = true;
-                virt.push(if inward { zoom_in } else { zoom_out });
-                if !k.scope_zooming {
-                    k.log.line(if inward { "ZOOM in (wheel)" } else { "ZOOM out (wheel)" });
+                zooming = Some(inward);
+                if k.scope_zooming != zooming {
+                    // The wheel line's `tap:key:` targets: once per spin, not per notch ([aim]
+                    // WheelUp's aim down the sight). The zoom waits until they are let go: the
+                    // game doesn't take aim down the sight while the zoom key is down.
+                    let code = if inward { config::WHEEL_UP } else { config::WHEEL_DOWN };
+                    let mut tapped = String::new();
+                    for t in k.cfg.lookup(&chain, code).unwrap_or_default() {
+                        if let (What::Key(c), true) = (&t.what, t.tap) {
+                            k.key_taps.push((*c, now, now + k.cfg.tap_ms));
+                            tapped.push_str(" + tap ");
+                            tapped.push_str(&config::key_name(*c));
+                        }
+                    }
+                    if !tapped.is_empty() {
+                        k.scope_zoom.delay(k.cfg.tap_ms);
+                        k.zoom_after = now + k.cfg.tap_ms;
+                    }
+                    let l = alloc::format!("ZOOM {} (wheel){tapped}", if inward { "in" } else { "out" });
+                    k.log.line(&l);
+                }
+                if now >= k.zoom_after {
+                    virt.push(if inward { zoom_in } else { zoom_out });
                 }
             }
         } else {
@@ -2444,6 +2529,7 @@ mod game {
         // The mouse (only for the game's own window, not in menus that took the pad).
         let wheel_now = wheel_held || k.ids.wheel.is_some_and(|id| values.contains_key(&id));
         let live = focus.is_some() && state != "menu" && !phone_here;
+        crate::confine::PLAY.store(focus.is_some() && state != "menu", Ordering::Relaxed);
         let menu_blocks_look = k.picker_open || shop_accept;
         let native = k.cfg.mouse.camera == CameraMode::Native && crate::LOOK_HOOKED.load(Ordering::Relaxed);
         camera::NATIVE_Y_FACTOR.store(k.cfg.mouse.vertical_sensitivity.to_bits(), Ordering::Relaxed);
@@ -2713,10 +2799,24 @@ mod game {
                 camera::ABSOLUTE.load(Ordering::Relaxed),
             );
             if d != k.diag_last {
-                let l = alloc::format!(
-                    "MOUSE input so far: {} {} seen, {} moves read, {} reads failed (last {}), {} absolute (ignored); focus {}",
-                    d.0, if host::native::on() { "events" } else { "WM_INPUT" }, d.1, d.2, camera::LAST_FAIL.load(Ordering::Relaxed), d.3, focus.is_some()
-                );
+                let l = if host::native::on() {
+                    alloc::format!(
+                        "MOUSE input so far: {} events seen, {} moves read, {} reads failed (last {}), {} absolute (ignored); focus {}",
+                        d.0, d.1, d.2, camera::LAST_FAIL.load(Ordering::Relaxed), d.3, focus.is_some()
+                    )
+                } else {
+                    let (rt_state, rt_events) = camera::raw_thread_status();
+                    let rt_label = match rt_state {
+                        2 => "active",
+                        3 => "fallback",
+                        1 => "starting",
+                        _ => "off",
+                    };
+                    alloc::format!(
+                        "MOUSE input so far: {} WM_INPUT seen ({} raw-thread, status={}), {} moves read, {} reads failed (last {}), {} absolute (ignored); focus {}",
+                        d.0, rt_events, rt_label, d.1, d.2, camera::LAST_FAIL.load(Ordering::Relaxed), d.3, focus.is_some()
+                    )
+                };
                 k.log.line(&l);
                 k.diag_last = d;
             } else if seen == 0 && !k.diag_warned && focus.is_some() && now > k.started_at + 15000 {
@@ -3318,10 +3418,11 @@ mod game {
             let mut notes = Vec::new();
             let installed = hooks::install(base, host::hooks::game_size(), &mut notes);
             let l = alloc::format!(
-                "HOOKS action values {}, pressed bit {}, pad {}",
+                "HOOKS action values {}, pressed bit {}, pad {}, input update {}",
                 if installed.rows { "on" } else { "OFF" },
                 if installed.digital { "on" } else { "OFF" },
-                if installed.pad { "on" } else { "off" }
+                if installed.pad { "on" } else { "off" },
+                if installed.input { "on" } else { "off" }
             );
             log.line(&l);
             for n in notes {
@@ -3440,7 +3541,8 @@ mod game {
                 rebound: BTreeMap::new(),
                 copied: BTreeMap::new(),
                 native_warned: alloc::collections::BTreeSet::new(),
-                kb_attached: false,
+                kb_filtered: false,
+                kb_unregistered_logged: false,
                 binds_dumped: false,
                 keybound: BTreeMap::new(),
                 keycombo: BTreeMap::new(),
@@ -3473,6 +3575,8 @@ mod game {
                 pressure_held: false,
                 world: false,
                 pressure_note: crate::toast::Notice::default(),
+                vodka_note: None,
+                note_until: 0,
                 pressure_toggle: crate::meter::Toggle::default(),
                 pressure_let_go: false,
                 repress: crate::meter::Repress::default(),
@@ -3501,7 +3605,8 @@ mod game {
                 fishing_fast: false,
                 wheel_queue: 0,
                 scope_zoom: Default::default(),
-                scope_zooming: false,
+                scope_zooming: None,
+                zoom_after: 0,
                 radio_was: false,
                 pool_ball: false,
                 pool_shot: false,
@@ -3576,13 +3681,27 @@ mod game {
             };
             state.load_config(true);
             state.cfg_check_at = sys::now_ms() + 1000;
+            // VODKA's own keyboard mode (vodka.rs): once, from the file VODKA's launcher passed.
+            let (found, l) = crate::vodka::check(state.cfg.vodka);
+            if !l.is_empty() {
+                state.log.line(&l);
+            }
+            if found == crate::vodka::Found::SwitchedOff {
+                state.vodka_note = Some(crate::toast::Notice::default());
+            }
             state.log.flush();
-            // The per-frame step runs from the game's pad update when that hook is in (a timer
-            // tick came only 2-6 times a second, against 15-25 game frames).
-            state.frame_driven = state.installed.pad;
+            // The per-frame step runs from the game's input update (or its pad update) when that
+            // hook is in (a timer tick came only 2-6 times a second, against 15-25 game frames).
+            state.frame_driven = state.installed.input || state.installed.pad;
             let l = alloc::format!(
                 "FRAME per-frame step from {}",
-                if state.frame_driven { "the game's pad update" } else { "nowhere (pad hooks missing)" }
+                if state.installed.input {
+                    "the game's input update (once per game frame)"
+                } else if state.installed.pad {
+                    "the game's pad update (only while a pad is there; else the camera / action reads)"
+                } else {
+                    "nowhere (input update and pad hooks missing)"
+                }
             );
             state.log.line(&l);
             state.log.flush();
@@ -3653,6 +3772,16 @@ mod game {
             (hints & 1 != 0, [hints & 2 != 0, hints & 4 != 0])
         }
 
+        static WHEEL_OPEN: AtomicBool = AtomicBool::new(false);
+
+        pub(crate) fn set_wheel_open(open: bool) {
+            WHEEL_OPEN.store(open, Ordering::Relaxed);
+        }
+
+        /// Whether a key holds the weapon wheel ([wheel] in front), for the keycaps (glyphs.rs).
+        pub fn wheel_open() -> bool {
+            WHEEL_OPEN.load(Ordering::Relaxed)
+        }
         /// The `layer:` sections on now, as name hashes (for the keycaps: glyphs.rs).
         static LAYERS: [core::sync::atomic::AtomicU32; 8] = [const { core::sync::atomic::AtomicU32::new(0) }; 8];
 
