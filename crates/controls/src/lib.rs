@@ -50,6 +50,7 @@ mod radiomenu;
 mod cable;
 mod confine;
 mod native_host;
+mod picker;
 mod phone_call;
 #[cfg(not(test))]
 mod phone_hud;
