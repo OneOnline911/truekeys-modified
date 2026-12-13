@@ -235,27 +235,6 @@ pub fn cursor_in_client(hwnd: Hwnd) -> Option<(f32, f32, bool)> {
 
 pub const WM_SETCURSOR: u32 = 0x0020;
 
-/// Make the process deliver relative mouse `WM_INPUT` messages to `hwnd`.
-///
-/// Raw-input registration is process-wide for each device, so this deliberately takes over a
-/// host's message-only raw-input window. truekeys reads the input before chaining the game's
-/// window procedure and does not pass the host's controller state through.
-pub fn register_raw_mouse(hwnd: Hwnd) -> bool {
-    let f = REGISTER_RAW_INPUT_DEVICES.get();
-    if f == 0 || hwnd.is_null() {
-        return false;
-    }
-    let device = RawInputDevice { us_usage_page: 0x01, us_usage: 0x02, dw_flags: 0, hwnd_target: hwnd };
-    // SAFETY: the structure and size are the documented RAWINPUTDEVICE layout on x64.
-    unsafe {
-        core::mem::transmute::<usize, extern "system" fn(*const RawInputDevice, u32, u32) -> i32>(f)(
-            &device,
-            1,
-            core::mem::size_of::<RawInputDevice>() as u32,
-        ) != 0
-    }
-}
-
 /// How many `ShowCursor(TRUE)` it took to show the cursor for a menu (hosts hide it).
 static CURSOR_SHOWS: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
 

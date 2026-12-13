@@ -137,10 +137,6 @@ static RAW_THREAD_EVENTS: AtomicI32 = AtomicI32::new(0);
 static REREGISTER_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
 static LAST_REREGISTER_MS: AtomicU64 = AtomicU64::new(0);
 const WM_APP_REREGISTER: u32 = host::os::WM_APP + 1;
-static RAW_WINDOW: AtomicUsize = AtomicUsize::new(0);
-static RAW_CLAIM_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-/// Whether truekeys successfully claimed raw mouse input for the game's window.
-pub static RAW_REGISTERED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 pub const WM_INPUT: u32 = 0x00FF;
 const RID_INPUT: u32 = 0x1000_0003;
@@ -344,27 +340,6 @@ pub fn add_counts(dx: i32, dy: i32) {
     if dx != 0 || dy != 0 {
         note_mouse_move();
     }
-}
-
-/// Claims the process-wide mouse raw-input registration for the game's window.
-///
-/// Some hosts use `RIDEV_INPUTSINK` on a message-only window. Windows keeps only one raw-input
-/// target per device in a process, so registering the game window here moves `WM_INPUT` back to
-/// the window subclass where truekeys can read it. The host's pad state remains ignored.
-pub fn register_raw_mouse(hwnd: host::os::Hwnd) -> bool {
-    if hwnd.is_null() {
-        return false;
-    }
-    let now = host::sys::now_us();
-    let same = RAW_WINDOW.load(Ordering::Acquire) == hwnd as usize;
-    if same && now.saturating_sub(RAW_CLAIM_US.load(Ordering::Relaxed)) < 1_000_000 {
-        return RAW_REGISTERED.load(Ordering::Acquire);
-    }
-    let ok = host::os::register_raw_mouse(hwnd);
-    RAW_WINDOW.store(hwnd as usize, Ordering::Release);
-    RAW_CLAIM_US.store(now, Ordering::Release);
-    RAW_REGISTERED.store(ok, Ordering::Release);
-    ok
 }
 
 /// Mouse counts since the last call.

@@ -709,7 +709,6 @@ mod game {
                 OLD_WNDPROC.store(prev, Ordering::Release);
                 HOOKED_HWND.store(hwnd as isize, Ordering::Release);
                 host::os::set_window_long_ptr(hwnd, host::os::GWLP_WNDPROC, wheel_wndproc as *const () as isize);
-                camera::register_raw_mouse(hwnd);
                 HOOK_NOTE.store(hwnd as isize, Ordering::Release);
             }
         }
@@ -1716,10 +1715,8 @@ mod game {
         camera::set_focused(focus.is_some());
         if let Some(h) = focus.filter(|_| !host::native::on()) {
             hook_wheel(h);
-            if HOOKED_HWND.load(Ordering::Acquire) != 0 {
-                // Raw-input registration is process-wide. Reassert the game-window target
-                // periodically in case a host re-registers its own sink after us.
-                camera::register_raw_mouse(h);
+            if k.cfg.mouse.camera != CameraMode::Off {
+                camera::start_raw_input_thread();
             }
         }
         // Scroll notches become key presses one at a time: each press lasts wheel_ms, then the key
@@ -2783,9 +2780,8 @@ mod game {
         let note = HOOK_NOTE.swap(0, Ordering::AcqRel);
         if note != 0 {
             let l = alloc::format!(
-                "MOUSE window hook on window {note:#x} (previous procedure {:#x}); raw input target {}",
-                OLD_WNDPROC.load(Ordering::Relaxed),
-                if camera::RAW_REGISTERED.load(Ordering::Acquire) { "claimed by truekeys" } else { "not claimed" }
+                "MOUSE window hook on window {note:#x} (previous procedure {:#x})",
+                OLD_WNDPROC.load(Ordering::Relaxed)
             );
             k.log.line(&l);
         }
