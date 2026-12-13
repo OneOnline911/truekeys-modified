@@ -33,7 +33,6 @@ mod meditation;
 mod meter_font;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod toast;
-mod dual_input;
 mod ui;
 mod peek;
 mod weapons;
@@ -380,11 +379,10 @@ mod game {
         kb_dev: u8,
         /// Keys the mod holds down in the game's input queue (key: targets, native mouse buttons).
         virt_down: Vec<u16>,
-        dual_input: crate::dual_input::DualInput,
-        dual_input_drove_release: bool,
         /// Held keys that don't open [talk] until they are let go: a mouse button it binds was already
         /// held for the game when they went down.
         talk_shut: Vec<u16>,
+        picker_confirm: crate::picker::Confirm,
         picker_open: bool,
         picker_scan_at: u64,
         key_taps: Vec<(u16, u64, u64)>,
@@ -2011,17 +2009,6 @@ mod game {
                 held.retain(|&c| c != code);
             }
         }
-        let dual_input_ready = world && focus.is_some() && state == "foot" && !phone_here && !minigame
-            && !held.contains(&0xA2);
-        if !dual_input_ready {
-            k.dual_input.cancel_context();
-        } else {
-            let picker_open = action_active(base, 0x1A9) && crate::menu::item_picker_open(base);
-            k.dual_input.observe(now, picker_open, || {
-                action_active(base, 0x28A)
-                    && crate::dual_input::RELEASE_ACTIONS.into_iter().all(|id| action_active(base, id))
-            });
-        }
         let shop_ready = focus.is_some() && state == "foot" && !minigame && !phone_here;
         let space_pressed = held.contains(&0x20) && !k.down.get(&0x20).copied().unwrap_or(false);
         let q_pressed = held.contains(&0x51) && !k.down.get(&0x51).copied().unwrap_or(false);
@@ -2588,19 +2575,6 @@ mod game {
             };
             k.log.line(&l);
         }
-        // The workout reads the two trigger actions as analog effort. Keep the native button
-        // events above, and add the short release ramp only after the workout has been identified.
-        let automatic_release = !pressure_down && k.throttle >= 1.0;
-        let effort = k.dual_input.release(now, automatic_release, held.contains(&0x01) && held.contains(&0x02));
-        if let Some(effort) = effort {
-            for id in crate::dual_input::RELEASE_ACTIONS {
-                let value = values.entry(id).or_insert(0.0);
-                *value = value.max(effort);
-            }
-        } else if k.dual_input_drove_release {
-            crate::dual_input::end_release(&mut k.last, &mut k.hist);
-        }
-        k.dual_input_drove_release = effort.is_some();
         let was_split = k.split.levels.is_some();
         let split_input = crate::meter::SplitInput {
             open: pressure_down,
@@ -3550,8 +3524,7 @@ mod game {
                 mg_ptr: (0.0, 0.0),
                 kb_dev: 0xFF,
                 virt_down: Vec::new(),
-                dual_input: Default::default(),
-                dual_input_drove_release: false,
+                picker_confirm: Default::default(),
                 talk_shut: Vec::new(),
                 picker_open: false,
                 picker_scan_at: 0,
