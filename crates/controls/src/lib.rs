@@ -2428,9 +2428,10 @@ mod game {
             k.cfg.keybind.iter().any(|(a, kc)| *kc == c && crate::meter::side(a) == Some(side) && k.cfg.pressure_actions.iter().any(|p| p == a))
         };
         let triggers_held = [0, 1].map(|side| held.iter().any(|&c| trigger_button(c, side)));
+        let dual_requested = triggers_held == [true; 2] && split.is_none();
         let at_zero = |c: u16| match split {
             Some(levels) => k.pressure_held && (0..2).any(|i| levels[i] <= hooks::RELEASED_AT && trigger_button(c, i)),
-            None => meter_zero && pressure_button(c),
+            None => !dual_requested && meter_zero && pressure_button(c),
         };
         let mut let_go = false;
         for &c in &held {
@@ -2462,6 +2463,11 @@ mod game {
         let virt_mouse = mouse_mask(&virt);
         let prev_mouse = mouse_mask(&k.virt_down);
         let zero_mouse = u8::from(at_zero(0x01)) | (u8::from(at_zero(0x02)) << 1);
+        // Activities that ask for both trigger actions together (exercises, meditation, and
+        // similar events) need the pair to be a full-pressure input even when the stored meter
+        // level is lower. Keep the safe drill's deliberate per-trigger split intact.
+        let dual_full = dual_requested && virt_mouse == 0b11;
+        let pressure_levels = crate::meter::pressure_levels(k.throttle, split, dual_full);
         let diag_sig = u32::from(held_mouse)
             | (u32::from(virt_mouse) << 2)
             | (u32::from(prev_mouse) << 4)
@@ -2469,17 +2475,20 @@ mod game {
             | (u32::from(k.pressure_held) << 8)
             | (u32::from(k.pressure_let_go) << 9)
             | (u32::from(k.split.levels.is_some()) << 10)
-            | (u32::from(repress) << 11);
+            | (u32::from(repress) << 11)
+            | (u32::from(dual_full) << 12);
         if diag_sig != k.dual_diag_sig || (held_mouse != 0 && now.saturating_sub(k.dual_diag_at) >= 1_000) {
             let active = [0x097, 0x098, 0x2C3, 0x2C4].map(|id| action_active(base, id));
             let read = [0x097, 0x098, 0x2C3, 0x2C4].map(|id| hooks::learn::read_recently(id));
             let down = virt_mouse & !prev_mouse;
             let up = prev_mouse & !virt_mouse;
             k.log.line(&alloc::format!(
-                "DUAL mouse held={held_mouse:02x} virt={virt_mouse:02x} prev={prev_mouse:02x} down={down:02x} up={up:02x} zero={zero_mouse:02x} pressure={} throttle={:.2} split={} repress={} let_go={} active={:?} read={:?} kb={}",
+                "DUAL mouse held={held_mouse:02x} virt={virt_mouse:02x} prev={prev_mouse:02x} down={down:02x} up={up:02x} zero={zero_mouse:02x} pressure={} throttle={:.2} split={} full={} levels={:?} repress={} let_go={} active={:?} read={:?} kb={}",
                 k.pressure_held,
                 k.throttle,
                 k.split.levels.is_some(),
+                dual_full,
+                pressure_levels,
                 repress,
                 k.pressure_let_go,
                 active,
@@ -2541,9 +2550,11 @@ mod game {
                 k.log.line(l);
             }
         }
-        let [left, right] = split.unwrap_or([k.throttle; 2]);
-        hooks::set_pressure([left, right, k.throttle]);
-        if left.min(right).min(k.throttle) < 1.0 && !k.cfg.pressure_actions.is_empty() && now.saturating_sub(k.pressure_states_ms) >= 250 {
+        hooks::set_pressure(pressure_levels);
+        if pressure_levels.into_iter().any(|level| level < 1.0)
+            && !k.cfg.pressure_actions.is_empty()
+            && now.saturating_sub(k.pressure_states_ms) >= 250
+        {
             k.pressure_states_ms = now;
             let mut states: Vec<(usize, usize)> = Vec::new();
             for n in &k.cfg.pressure_actions {
