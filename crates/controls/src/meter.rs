@@ -260,6 +260,19 @@ pub fn side(action: &str) -> Option<usize> {
     }
 }
 
+/// The levels used by the pressure-action hook: left, right, and shared. A simultaneous pair of
+/// virtual trigger buttons is a discrete game input in activities such as exercises and
+/// meditation, so it must not inherit a lower stored meter level. The safe drill is the exception:
+/// its split levels are deliberately preserved.
+pub fn pressure_levels(shared: f32, split: Option<[f32; 2]>, dual_full: bool) -> [f32; 3] {
+    if dual_full && split.is_none() {
+        [1.0; 3]
+    } else {
+        let [left, right] = split.unwrap_or([shared; 2]);
+        [left, right, shared]
+    }
+}
+
 /// What the game reads all the time at the safe drill: SCRIPT_LT / SCRIPT_RT (the two gauges),
 /// SCRIPT_RRIGHT (quit) and SCRIPT_PAD_DOWN...
 const DRILL_READS: [usize; 4] = [0x2C3, 0x2C4, 0x2C0, 0x2C8];
@@ -631,6 +644,13 @@ mod tests {
     #[test]
     fn sides_by_name() {
         assert_eq!((side("SCRIPT_LT"), side("CONTEXT_RT"), side("VEH_ACCELERATE")), (Some(0), Some(1), None));
+    }
+
+    #[test]
+    fn dual_trigger_pressure_is_full_but_split_pressure_is_preserved() {
+        assert_eq!(pressure_levels(0.32, None, true), [1.0, 1.0, 1.0]);
+        assert_eq!(pressure_levels(0.32, None, false), [0.32, 0.32, 0.32]);
+        assert_eq!(pressure_levels(0.32, Some([0.15, 0.8]), true), [0.15, 0.8, 0.32]);
     }
 
     #[test]
