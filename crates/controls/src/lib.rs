@@ -380,6 +380,10 @@ mod game {
         kb_dev: u8,
         /// Keys the mod holds down in the game's input queue (key: targets, native mouse buttons).
         virt_down: Vec<u16>,
+        /// Last compact dual-mouse diagnostic state; the diagnostic logs transitions and a
+        /// heartbeat while either trigger is held, so a long run does not produce one line/frame.
+        dual_diag_sig: u32,
+        dual_diag_at: u64,
         /// Held keys that don't open [talk] until they are let go: a mouse button it binds was already
         /// held for the game when they went down.
         talk_shut: Vec<u16>,
@@ -2445,6 +2449,46 @@ mod game {
         }
         virt.sort_unstable();
         virt.dedup();
+
+        // Dual-button diagnostics: distinguish the physical mouse state from the virtual key
+        // state sent to the game's keyboard device. A workout can keep the physical buttons down
+        // while still needing a new virtual press after a release; log both masks and the action
+        // state/read evidence around that boundary. Transitions are always logged, plus a 1-second
+        // heartbeat while either button is held.
+        let mouse_mask = |codes: &[u16]| {
+            u8::from(codes.contains(&0x01)) | (u8::from(codes.contains(&0x02)) << 1)
+        };
+        let held_mouse = mouse_mask(&held);
+        let virt_mouse = mouse_mask(&virt);
+        let prev_mouse = mouse_mask(&k.virt_down);
+        let zero_mouse = u8::from(at_zero(0x01)) | (u8::from(at_zero(0x02)) << 1);
+        let diag_sig = u32::from(held_mouse)
+            | (u32::from(virt_mouse) << 2)
+            | (u32::from(prev_mouse) << 4)
+            | (u32::from(zero_mouse) << 6)
+            | (u32::from(k.pressure_held) << 8)
+            | (u32::from(k.pressure_let_go) << 9)
+            | (u32::from(k.split.levels.is_some()) << 10)
+            | (u32::from(repress) << 11);
+        if diag_sig != k.dual_diag_sig || (held_mouse != 0 && now.saturating_sub(k.dual_diag_at) >= 1_000) {
+            let active = [0x097, 0x098, 0x2C3, 0x2C4].map(|id| action_active(base, id));
+            let read = [0x097, 0x098, 0x2C3, 0x2C4].map(|id| hooks::learn::read_recently(id));
+            let down = virt_mouse & !prev_mouse;
+            let up = prev_mouse & !virt_mouse;
+            k.log.line(&alloc::format!(
+                "DUAL mouse held={held_mouse:02x} virt={virt_mouse:02x} prev={prev_mouse:02x} down={down:02x} up={up:02x} zero={zero_mouse:02x} pressure={} throttle={:.2} split={} repress={} let_go={} active={:?} read={:?} kb={}",
+                k.pressure_held,
+                k.throttle,
+                k.split.levels.is_some(),
+                repress,
+                k.pressure_let_go,
+                active,
+                read,
+                k.kb_dev
+            ));
+            k.dual_diag_sig = diag_sig;
+            k.dual_diag_at = now;
+        }
         if k.kb_dev < 32 {
             // SAFETY: the game's own event queue function, with the attached keyboard's id.
             unsafe {
@@ -3525,6 +3569,8 @@ mod game {
                 mg_ptr: (0.0, 0.0),
                 kb_dev: 0xFF,
                 virt_down: Vec::new(),
+                dual_diag_sig: u32::MAX,
+                dual_diag_at: 0,
                 picker_confirm: Default::default(),
                 talk_shut: Vec::new(),
                 picker_open: false,
