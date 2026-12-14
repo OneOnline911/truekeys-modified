@@ -1185,9 +1185,9 @@ WheelUp = SNIPER_ZOOM_IN_SECONDARY
         // mappings follow these actions' keys in the plug-in); neither key presses an arrow, and
         // the arrows don't press them.
         let (c, _) = Config::parse(include_str!("../../../config/truekeys.ini"));
-        let (n, z) = (key_code("N").unwrap(), key_code("Z").unwrap());
+        let (up, z) = (key_code("Up").unwrap(), key_code("Z").unwrap());
         let on = |a: &str, k: u16| c.keybind.iter().any(|(n, kk)| n == a && *kk == k);
-        assert!(on("PHONE", n), "PHONE on N");
+        assert!(on("PHONE", up), "PHONE on Up");
         assert!(["SELECT_RADAR_MODE", "MAINTAIN_RADAR_MODE", "REVEAL_HUD"].iter().all(|a| on(a, z)), "radar on Z");
         for state in ["foot", "car"] {
             let chain = c.chain(state, false);
