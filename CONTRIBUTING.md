@@ -15,7 +15,9 @@ You are responsible for the change, not the tool.
   This holds as a stopgap too, and "for now" too.
 - No new `pad:` targets in `config/truekeys.ini`.
 - No code that writes the game's pad state, imitates a controller (XInput or otherwise) or lets the
-  host's pad through while truekeys is on. `host_pad = ignore` stays the default.
+  host's pad through while the keyboard and mouse are in use. A real controller gets the game only
+  while it is the device in use (`host_pad = auto`, the default; `crates/controls/src/device.rs`):
+  a key never reaches the game as pad input.
 - When the game only reacts to a pad button somewhere (it checks the pad itself rather than an
   action), the fix is to hook that check so it reads the game action instead. One example is
   `HIDDEN_BY_BINDING` in `crates/controls/src/lib.rs`, which sends D-pad mappings the action table
@@ -71,6 +73,8 @@ These rules cover the defaults and the code. Players can bind anything they like
 - **Keep to the existing layout**: `crates/host`, `crates/controls`, `crates/runtime`,
   `installer/`, `tools/`, `config/`. Don't move the project into a subfolder or add a parallel copy of
   a crate.
+- **Don't hard-code keys** in the code for something a player presses: every key comes from
+  `truekeys.ini`, so other layouts (AZERTY's ZQSD) can remap it. See AGENTS.md for how.
 - Keep one change per PR.
 - What you send in is licensed under the project's license, the [GNU GPL v3.0](LICENSE).
 

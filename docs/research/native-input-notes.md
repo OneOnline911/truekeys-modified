@@ -23,6 +23,18 @@ Ghidra scripts used for this (decompile a list of addresses, trace callers, read
   `0x65B4E00` (0x78), threshold `0x65B4F20` (0x50).
 - Source sets are shared between mappings: growing one in place corrupts its neighbours (caught with
   a hardware write watch). Always give a mapping a copy of its own.
+- Input listeners (prompts and the like) are filed by input source: `0x14097CC80 (registry, listener)`
+  asks `0x1452466E0` for the sources of each of the listener's actions and adds the listener to
+  that source's list (`registry + 0x140`, a map; `+0x118 / +0x120` all listeners). `0x1406F9820`
+  walks every list each frame. Change an action's sources while listeners are filed and one is
+  still under the old source when it goes: the next walk calls into a dead object (a null vtable
+  at `0x140613B56`). That is the crash of handing the bindings to another device in mid-game.
+  The game's own way out is the byte `0x14AB7B151`: its control update `0x142232FF0` clears it
+  (`0x142232C80`), sets it when it applies a queued binding change (`0x141C82242`, together with
+  `0x14AB7B152`), then runs the input update; while it is set, `0x14097C340` (from the registry's
+  update `0x14097C000`) empties the map and files every listener again (`0x1456E1B90`). The
+  routing-dirty mark (`control system + 0x2787`, cleared by `0x141509B80`) does not set it.
+  `host_pad = auto` sets the byte with each change of sources until the routing is rebuilt.
 
 ## Weapons
 
