@@ -225,6 +225,9 @@ mod game {
         unsafe { mappings(base, id) }.into_iter().any(|mapping| crate::peek::r8(mapping + 0x41) == 1)
     }
 
+    // Frontend shops use LB/RB; other tabbed menus use one of the GAME_MENU_TAB actions.
+    const SHOP_TAB_ACTIONS: [usize; 6] = [0x190, 0x191, 0x1B1, 0x1B2, 0x1C5, 0x1C6];
+
     fn menu_input_diagnostic(base: usize, k: &Controls) -> String {
         const ACTIONS: [(usize, &str); 7] = [
             (0x18C, "FRONTEND_ACCEPT"),
@@ -2025,7 +2028,10 @@ mod game {
         } else if space_pressed || q_pressed || now >= k.shop_scan_at {
             k.shop_hints = if crate::menu::shop_open(base) {
                 (
-                    action_active(base, 0x1B1) || action_active(base, 0x1C5), // GAME_MENU_TAB_LEFT[_ALT]
+                    // Shops use either the frontend shoulder actions or the game-menu tab
+                    // actions, depending on the tabbed screen. Q must be routed to the
+                    // native F13 slot for all of them; otherwise the common Tab alias wins.
+                    SHOP_TAB_ACTIONS.into_iter().any(|id| action_active(base, id)),
                     shop_accept_active(),
                 )
             } else {
