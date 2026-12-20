@@ -162,8 +162,17 @@ fn prologues_match(base: usize) -> Option<usize> {
     PROLOGUES.iter().position(|(rva, bytes)| {
         // SAFETY: the supported image's code, mapped at `base`.
         let have = unsafe { core::slice::from_raw_parts((base + rva) as *const u8, bytes.len()) };
-        have != bytes
+        have != bytes && !(is_larp_lock_detour(*rva, have))
     })
+}
+
+/// larp-more-better replaces the title's two UI lock entries with ABI-compatible
+/// tail detours.  The meter calls those entries while invoking its movie, so the
+/// normal stock-prologue gate would reject an otherwise supported game build.
+/// Keep this exception limited to the two lock RVAs and the detour opcode; every
+/// other UI function must still match the supported build exactly.
+fn is_larp_lock_detour(rva: usize, bytes: &[u8]) -> bool {
+    matches!(rva, LOCK_ENTER | LOCK_LEAVE) && bytes.first() == Some(&0xE9)
 }
 
 impl Meter {
@@ -486,5 +495,13 @@ mod tests {
     fn value_is_48_bytes() {
         assert_eq!(core::mem::size_of::<Value>(), 48);
         assert_eq!(core::mem::align_of::<ViewParams>(), 16);
+    }
+
+    #[test]
+    fn larp_lock_detours_are_allowed_only_at_the_two_ui_lock_entries() {
+        assert!(is_larp_lock_detour(LOCK_ENTER, &[0xE9]));
+        assert!(is_larp_lock_detour(LOCK_LEAVE, &[0xE9]));
+        assert!(!is_larp_lock_detour(LOCK_ENTER, &[0xFF]));
+        assert!(!is_larp_lock_detour(INVOKE, &[0xE9]));
     }
 }

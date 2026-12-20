@@ -92,7 +92,7 @@ EXTRA = {
 # keys follow the label), the runtime swaps the game's numbers for `Main_Button_<5000 + N>`, the
 # same pictures with those letters (crates/runtime/src/icons.rs: walk_stick_icon).
 ZQSD_BASE = 5000
-WALK_LETTERS = {12: ['W'], 13: ['S'], 14: ['A'], 15: ['D'], 17: ['W', 'ASD'], 18: ['W', 'S'], 19: ['A', 'D'],
+WALK_LETTERS = {12: ['W'], 13: ['S'], 14: ['A'], 15: ['D'], 17: ['W'], 18: ['W', 'S'], 19: ['A', 'D'],
                 20: ['W', 'ASD'], 58: ['W', 'ASD']}
 ZQSD = {'W': 'Z', 'A': 'Q'}
 # Every icon number the game's library has (Main's statics), in order.
@@ -237,21 +237,32 @@ def blobs(im):
                 out.append((min(xs), min(ys), max(xs) + 1, max(ys) + 1))
     return sorted(out, key=lambda b: (b[1], b[0]))
 
-def letters_in(im, box):
-    """The letters on one key: (x0, y0, x1, y1) of each, left to right (split at empty columns)."""
+def letters_in(im, box, count=None):
+    """The label groups on one key: (x0, y0, x1, y1) of each, in reading order.
+
+    Some of the stick labels are deliberately laid out on two rows (for example the
+    combined W / ASD prompt).  Also, the W glyph has separated strokes, so splitting
+    on empty columns would mistake one W for three letters.  Split into text rows first,
+    then treat each row as one label group.  A row can contain several letters (ASD),
+    which are intentionally kept together because it is one unchanged fallback label.
+    """
     px = im.load()
     x0, y0, x1, y1 = box
-    cols = [x for x in range(x0 + 3, x1 - 3) if any(ink(px[x, y]) for y in range(y0 + 3, y1 - 3))]
-    runs = []
-    for x in cols:
-        if runs and x - runs[-1][-1] <= 1:
-            runs[-1].append(x)
+    rows = [y for y in range(y0 + 3, y1 - 3)
+            if any(ink(px[x, y]) for x in range(x0 + 3, x1 - 3))]
+    row_runs = []
+    for y in rows:
+        if row_runs and y - row_runs[-1][-1] <= 1:
+            row_runs[-1].append(y)
         else:
-            runs.append([x])
+            row_runs.append([y])
     out = []
-    for r in runs:
-        ys = [y for y in range(y0 + 3, y1 - 3) if any(ink(px[x, y]) for x in r)]
-        out.append((r[0], ys[0], r[-1] + 1, ys[-1] + 1))
+    if count == 1 and len(row_runs) > 1:
+        row_runs = row_runs[:1]
+    for ys in row_runs:
+        cols = [x for x in range(x0 + 3, x1 - 3) if any(ink(px[x, y]) for y in ys)]
+        if cols:
+            out.append((cols[0], ys[0], cols[-1] + 1, ys[-1] + 1))
     return out
 
 def letter_mask(keycap):
@@ -274,37 +285,40 @@ def relabel(im, n, swaps, keycaps_dir):
     im = im.convert('RGBA').copy()
     keys = blobs(im)
     want = WALK_LETTERS[n]
-    if len(keys) != len(want):
-        sys.exit(f'stick {n}: {len(keys)} keys, expected {len(want)}')
+    # A graphic can contain several label groups on one key (W/S and W/ASD), while
+    # the two horizontal labels on 19 are separate key shapes.  Validate the labels,
+    # not just the alpha blobs that happen to contain them.
+    found = []
+    for box in keys:
+        found.extend(letters_in(im, box, len(want) if len(keys) == 1 else 1))
+    if len(found) != len(want):
+        sys.exit(f'stick {n}: {len(found)} label groups, expected {len(want)}')
     px = im.load()
-    for box, names in zip(keys, want):
-        found = letters_in(im, box)
-        if len(found) != len(names):
-            sys.exit(f'stick {n}: {len(found)} letters on a key, expected {names}')
-        for (x0, y0, x1, y1), name in zip(found, names):
-            if name not in swaps:
-                continue
-            ink_rgb = min((px[x, y][:3] for y in range(y0, y1) for x in range(x0, x1) if px[x, y][3] == 255), key=sum)
-            # Clear the old letter and its soft edge (a pixel around it), inside the key.
-            for y in range(max(box[1] + 2, y0 - 1), min(box[3] - 2, y1 + 1)):
-                for x in range(max(box[0] + 2, x0 - 1), min(box[2] - 2, x1 + 1)):
-                    if px[x, y][3] > 0:
-                        px[x, y] = (255, 255, 255, 255)
-            m = letter_mask(Image.open(os.path.join(keycaps_dir, swaps[name] + '.png')))
-            h = y1 - y0
-            w = max(1, round(m.width * h / m.height))
-            m = m.resize((w, h), Image.LANCZOS)
-            cx = (x0 + x1) // 2
-            at = (cx - w // 2, y0)
-            mp = m.load()
-            for y in range(h):
-                for x in range(w):
-                    t = mp[x, y] / 255
-                    if t <= 0:
-                        continue
-                    X, Y = at[0] + x, at[1] + y
-                    r, g, b, a = px[X, Y]
-                    px[X, Y] = tuple(round(c * (1 - t) + d * t) for c, d in zip((r, g, b), ink_rgb)) + (a,)
+    for box, name in zip(found, want):
+        if name not in swaps:
+            continue
+        x0, y0, x1, y1 = box
+        ink_rgb = min((px[x, y][:3] for y in range(y0, y1) for x in range(x0, x1) if px[x, y][3] == 255), key=sum)
+        # Clear the old letter and its soft edge (a pixel around it), inside the label.
+        for y in range(y0 - 1, y1 + 1):
+            for x in range(x0 - 1, x1 + 1):
+                if px[x, y][3] > 0:
+                    px[x, y] = (255, 255, 255, 255)
+        m = letter_mask(Image.open(os.path.join(keycaps_dir, swaps[name] + '.png')))
+        h = y1 - y0
+        w = max(1, round(m.width * h / m.height))
+        m = m.resize((w, h), Image.LANCZOS)
+        cx = (x0 + x1) // 2
+        at = (cx - w // 2, y0)
+        mp = m.load()
+        for y in range(h):
+            for x in range(w):
+                t = mp[x, y] / 255
+                if t <= 0:
+                    continue
+                X, Y = at[0] + x, at[1] + y
+                r, g, b, a = px[X, Y]
+                px[X, Y] = tuple(round(c * (1 - t) + d * t) for c, d in zip((r, g, b), ink_rgb)) + (a,)
     return im
 
 
