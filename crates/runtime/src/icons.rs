@@ -519,25 +519,25 @@ mod tests {
         assert_eq!(k("car", "RT"), key_code("W"));
         assert_eq!(k("car", "Y"), key_code("F"));
         assert_eq!(k("menu", "A"), key_code("Enter"));
-        assert_eq!(k("menu", "B"), key_code("LCtrl"));
+        assert_eq!(k("menu", "B"), key_code("Esc"));
         assert_eq!(k("menu", "X"), key_code("R"));
         assert_eq!(k("menu", "LB"), key_code("Q"));
         assert_eq!(k("menu", "RB"), key_code("E"));
         assert_eq!(k("foot", "LB"), key_code("Tab"));
         assert_eq!(k("foot", "RB"), key_code("Q"));
         let a = |state: &str, action: &str| key_for_action(&c, state, action);
-        assert_eq!(a("foot", "GAME_MENU_CANCEL"), key_code("LCtrl"));
-        // Every accept prompt reads Space, in menus and in in-world screens (ATM, shops, pickers).
+        assert_eq!(a("foot", "GAME_MENU_CANCEL"), key_code("Backspace"));
+        // Every accept prompt reads Enter, in menus and in in-world screens (ATM, shops, pickers).
         for state in ["foot", "car", "menu"] {
             for action in ["FRONTEND_ACCEPT", "GAME_MENU_ACCEPT", "FRONTEND_RDOWN", "MAP_MENU_ACCEPT",
                 "FEED_MESSAGE_ACCEPT", "PHONE_NOTIFICATION_ACCEPT", "SKIP_CUTSCENE"]
             {
-                assert_eq!(a(state, action), key_code("Space"), "{state} {action}");
+                assert_eq!(a(state, action), key_code("Enter"), "{state} {action}");
             }
         }
         assert_eq!(a("foot", "HUD_QUICK_SELECT_NEXT_WHEEL"), key_code("Mouse2"));
         assert_eq!(a("foot", "HUD_QUICK_SELECT_QUICK_USE_SECONDARY"), key_code("F"));
-        assert_eq!(a("foot", "PHONE"), key_code("N"));
+        assert_eq!(a("foot", "PHONE"), key_code("Up"));
         // Through a spare key, pressed while aiming: the wheel zooms a scope, X switches shoulder.
         assert_eq!(a("foot", "SNIPER_ZOOM_IN_SECONDARY"), key_code("WheelUp"));
         assert_eq!(a("foot", "SNIPER_ZOOM_OUT_SECONDARY"), key_code("WheelDown"));
