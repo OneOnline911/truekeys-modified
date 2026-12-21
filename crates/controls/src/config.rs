@@ -1239,18 +1239,18 @@ WheelUp = SNIPER_ZOOM_IN_SECONDARY
     }
 
     #[test]
-    fn space_is_the_stock_accept_key() {
+    fn enter_is_the_stock_accept_key() {
         let (stock, _) = Config::parse(include_str!("../../../config/truekeys.ini"));
         for action in ["FRONTEND_ACCEPT", "GAME_MENU_ACCEPT", "FRONTEND_RDOWN", "MAP_MENU_ACCEPT", "FEED_MESSAGE_ACCEPT",
             "PHONE_NOTIFICATION_ACCEPT", "SKIP_CUTSCENE"]
         {
             let keys: Vec<u16> = stock.keybind.iter().filter(|(a, _)| a == action).map(|&(_, k)| k).collect();
-            assert_eq!(keys, [0x20], "{action}");
+            assert_eq!(keys, [0x0D], "{action}");
         }
-        // [menu]: Enter and the left button press the native Space.
+        // Enter is native; the left button aliases Enter in menus.
         let menu = stock.chain("menu", false);
-        for key in [0x0D, 0x01] {
-            assert!(stock.lookup(&menu, key).is_some_and(|t| t.iter().any(|t| t.what == What::Key(0x20))), "{key:#x}");
+        for key in [0x01] {
+            assert!(stock.lookup(&menu, key).is_some_and(|t| t.iter().any(|t| t.what == What::Key(0x0D))), "{key:#x}");
         }
     }
 
