@@ -2163,8 +2163,9 @@ mod game {
         // The camera cable at the safe (cable.rs): looked for while the game reads its push / pull.
         // SAFETY: as for play_state; reads only.
         hooks::CABLE_STATE.store(unsafe { hooks::action_state(base, crate::cable::MOVE) }.unwrap_or(0), Ordering::Relaxed);
-        let seen = hooks::CABLE_FRAME.load(Ordering::Relaxed);
-        let cable_watch = seen != 0 && state == "foot" && hooks::learn::frame().wrapping_sub(seen) <= 20;
+        // The mission safe can read only the push/pull axis, unlike the tutorial path which also
+        // reads the auxiliary script actions. The axis itself is the reliable safe-cable signal.
+        let cable_watch = state == "foot" && hooks::learn::read_recently(crate::cable::MOVE);
         hooks::learn::set_tracking(hooks::learn::CABLE_READS, cable_watch);
         if !cable_watch {
             k.cable_watch_ms = 0;
@@ -3040,7 +3041,9 @@ mod game {
         } else if cable && live {
             camera::NATIVE_ON.store(false, Ordering::Release);
             let (dx, _) = camera::take();
-            let v = k.cable_stick.step(dx, k.cfg.mouse.wheel_sensitivity, cable_dt);
+            let mouse = k.cable_stick.step(dx, k.cfg.mouse.wheel_sensitivity, cable_dt);
+            let keys = crate::cable::key_bend(k.cfg.walk_keys(), |key| held.contains(&key));
+            let v = mouse + keys;
             if let (Some(id), true) = (k.ids.look_lr, v != 0.0) {
                 *values.entry(id).or_insert(0.0) += v;
             }

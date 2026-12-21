@@ -15,9 +15,24 @@ pub fn watches_action(id: usize) -> bool {
     READS.contains(&id) || QUIET.contains(&id)
 }
 
-/// The cable is being guided, by what the game has read lately.
+/// The cable is being guided, by what the game has read lately. The mission variant can read only
+/// the push/pull axis, so that action is the reliable discriminator; the other reads are useful
+/// evidence but are not required to begin routing the mouse.
 pub fn guiding(read: impl Fn(usize) -> bool) -> bool {
-    READS.iter().all(|&id| read(id)) && !QUIET.iter().any(|&id| read(id))
+    read(MOVE) && !QUIET.iter().any(|&id| read(id))
+}
+
+/// The horizontal alternatives for the configured walking keys. They follow the layout's walk
+/// keys, so an AZERTY-style Q / D layout bends left/right with Q / D rather than hard-coded A / D.
+pub fn key_bend(keys: [Option<u16>; 4], held: impl Fn(u16) -> bool) -> f32 {
+    let mut bend = 0.0;
+    if keys[2].is_some_and(&held) {
+        bend -= 1.0;
+    }
+    if keys[3].is_some_and(&held) {
+        bend += 1.0;
+    }
+    bend
 }
 
 /// Mouse counts worth a second of the stick fully to one side.
@@ -105,5 +120,17 @@ mod tests {
             let v = Stick::default().step(c, 1.0, 16);
             assert!(v == 0.0 || (LEAST..=1.0).contains(&v));
         }
+    }
+
+    #[test]
+    fn horizontal_alternates_follow_remapped_walk_keys() {
+        let stock = [Some(0x57), Some(0x53), Some(0x41), Some(0x44)]; // W / S / A / D
+        assert_eq!(key_bend(stock, |key| key == 0x41), -1.0);
+        assert_eq!(key_bend(stock, |key| key == 0x44), 1.0);
+
+        let keys = [Some(0x5A), Some(0x53), Some(0x51), Some(0x44)]; // Z / S / Q / D
+        assert_eq!(key_bend(keys, |key| key == 0x51), -1.0);
+        assert_eq!(key_bend(keys, |key| key == 0x44), 1.0);
+        assert_eq!(key_bend(keys, |key| key == 0x41), 0.0);
     }
 }
