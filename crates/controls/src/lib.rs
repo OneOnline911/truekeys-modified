@@ -49,8 +49,12 @@ mod scope;
 mod radiomenu;
 #[cfg_attr(test, allow(dead_code))]
 mod cable;
+#[cfg_attr(test, allow(dead_code))]
+mod drone;
 mod confine;
 mod device;
+mod interaction;
+mod prompt_widgets;
 mod native_host;
 mod picker;
 mod phone_call;
@@ -537,6 +541,12 @@ mod game {
         cable_stick: crate::cable::Stick,
         cable_ms: u64,
         cable_watch_ms: u64,
+        /// The helicopter / drone is turned by the right stick (drone.rs): the mouse sideways
+        /// as that stick, and the last step's time.
+        drone: bool,
+        drone_stick: crate::cable::Stick,
+        drone_stick_y: crate::cable::Stick,
+        drone_ms: u64,
         /// When the pressure actions' states were last looked up.
         pressure_states_ms: u64,
         /// The meter on the game's own UI (ui.rs).
@@ -605,6 +615,7 @@ mod game {
         hand_raw: Option<Option<(u64, u64)>>,
         hand_dumped: Vec<(u64, u64)>,
         melee: bool,
+        interaction_presses: crate::interaction::Presses,
         pool_shot: bool,
         pool_cue: bool,
         pool_stick: crate::pool::Cue,
@@ -959,6 +970,8 @@ mod game {
             self.write_status();
             self.keys = cfg.keys();
             self.tap_hold.clear();
+            self.interaction_presses.reload(&cfg);
+            runtime::INTERACTIONS.configure(&cfg, &self.hashes);
             self.map_pan_keys = cfg.map_pan_keys();
             self.shop_prev_key = cfg.shop_prev_tab_key();
             self.atm_amount_keys = cfg.atm_amount_keys();
@@ -2020,6 +2033,11 @@ mod game {
         // SAFETY: the supported image is mapped at `base`; plain reads of the game's player data.
         let (own_pad, in_vehicle, driver, kind) = unsafe { play_state(base) };
         let state = state_name(&k.cfg, own_pad, in_vehicle, driver, kind);
+        let watch_interactions = state == "foot" && !pad_mode && focus.is_some();
+        runtime::WATCH_INTERACTIONS.store(watch_interactions, Ordering::Relaxed);
+        if !watch_interactions {
+            runtime::INTERACTIONS.clear();
+        }
         // The trigger pressure note, once per load into the world.
         // SAFETY: as above.
         let world = unsafe { !((base + LOCAL_PLAYER) as *const *const u8).read().is_null() };
@@ -2180,6 +2198,21 @@ mod game {
             k.log.line(if cable { "CABLE guided: the mouse sideways = LOOK_LR" } else { "CABLE no longer guided" });
         }
         let cable_dt = now.saturating_sub(core::mem::replace(&mut k.cable_ms, now));
+        // The helicopter's right stick (drone.rs): the drone in "Close Surveillance" counts as a
+        // helicopter, and turning it is LOOK_LR, which the sideways mouse must become.
+        // SAFETY: as for play_state; reads only.
+        hooks::DRONE_STATE.store(unsafe { hooks::action_state(base, crate::drone::LOOK_LR) }.unwrap_or(0), Ordering::Relaxed);
+        let seen = hooks::DRONE_FRAME.load(Ordering::Relaxed);
+        let drone_watch = seen != 0 && state == "heli" && hooks::learn::frame().wrapping_sub(seen) <= 20;
+        hooks::learn::set_tracking(hooks::learn::DRONE_READS, drone_watch);
+        let drone = drone_watch && crate::drone::yawing(hooks::learn::read_recently);
+        if drone != k.drone {
+            k.drone = drone;
+            k.drone_stick = Default::default();
+            k.drone_stick_y = Default::default();
+            k.log.line(if drone { "HELI yaw: the mouse sideways = LOOK_LR (rotate)" } else { "HELI yaw no longer guided" });
+        }
+        let drone_dt = now.saturating_sub(core::mem::replace(&mut k.drone_ms, now));
         // The pool table's modes (pool.rs), looked for while the game reads the cue's aim.
         // SAFETY: as for play_state; reads only.
         hooks::POOL_STATE.store(unsafe { hooks::action_state(base, crate::pool::AIM_LR) }.unwrap_or(0), Ordering::Relaxed);
@@ -2618,12 +2651,25 @@ mod game {
             k.scope_zoom = Default::default();
         }
         k.scope_zooming = zooming;
+        if watch_interactions {
+            let pressed = held.iter().any(|c| !k.down.get(c).copied().unwrap_or(false));
+            runtime::refresh_interaction_widgets(now, pressed || k.interaction_presses.awaiting_release());
+        }
         for &code in &held {
             if phone_here && phone_mouse(code) {
                 continue;
             }
-            let Some(targets) = k.cfg.lookup(&chain, code) else { continue };
             let pressed = !k.down.get(&code).copied().unwrap_or(false);
+            if pressed && watch_interactions {
+                if let Some(label) = k.interaction_presses.press(&k.cfg, &chain, &runtime::INTERACTIONS, code, now) {
+                    if k.interaction_presses.awaiting_release_for(code) {
+                        host::log::line(format_args!("truekeys: {label} prompt, melee only on short release"));
+                    } else {
+                        host::log::line(format_args!("truekeys: {label} prompt, guarding against extra melee until release"));
+                    }
+                }
+            }
+            let Some(targets) = k.interaction_presses.lookup(&k.cfg, &chain, code) else { continue };
             if pressed {
                 new_presses.push((code, targets.to_vec()));
                 if targets.iter().any(|t| t.toggle) {
@@ -2673,6 +2719,15 @@ mod game {
                 }
             }
         }
+        // The native key has been down from the start, so the game times Drop
+        // itself. Only a quick release may add the configured kick alias.
+        let drop_chain = (watch_interactions && !phone_here && !wheel_key && !minigame)
+            .then_some(chain.as_slice());
+        if let Some(alias) = k.interaction_presses.finish_frame(&k.cfg, drop_chain,
+            &runtime::INTERACTIONS, &held, now) {
+            k.key_taps.push((alias, now, now + k.cfg.tap_ms));
+            host::log::line(format_args!("truekeys: hold prompt, short release, sending melee tap"));
+        }
         let tap_hold_held: Vec<u16> = held.iter().copied().filter(|&c| !(phone_here && phone_mouse(c))).collect();
         let tap_hold_step = k.tap_hold.step(
             now,
@@ -2681,7 +2736,7 @@ mod game {
             focus.is_some(),
             &tap_hold_held,
             |c| k.down.get(&c).copied().unwrap_or(false),
-            |c| k.cfg.lookup(&chain, c),
+            |c| k.interaction_presses.lookup(&k.cfg, &chain, c),
         );
         for t in &tap_hold_step.held {
             match &t.what {
@@ -3045,6 +3100,22 @@ mod game {
             let keys = crate::cable::key_bend(k.cfg.walk_keys(), |key| held.contains(&key));
             let v = mouse + keys;
             if let (Some(id), true) = (k.ids.look_lr, v != 0.0) {
+                *values.entry(id).or_insert(0.0) += v;
+            }
+            k.cam_pending = None;
+        } else if drone && live && !wheel_now {
+            // The helicopter / drone turns on the right stick (LOOK_LR): the sideways mouse is
+            // that stick, and up/down is LOOK_UD as a stick, so the camera doesn't take the
+            // mouse here (its heading would not turn the vehicle).
+            camera::NATIVE_ON.store(false, Ordering::Release);
+            let (dx, dy) = camera::take();
+            let sens = k.cfg.mouse.wheel_sensitivity;
+            let v = k.drone_stick.step(dx, sens, drone_dt);
+            if let (Some(id), true) = (k.ids.look_lr, v != 0.0) {
+                *values.entry(id).or_insert(0.0) += v;
+            }
+            let v = k.drone_stick_y.step(dy, sens, drone_dt);
+            if let (Some(id), true) = (k.ids.look_ud, v != 0.0) {
                 *values.entry(id).or_insert(0.0) += v;
             }
             k.cam_pending = None;
@@ -4001,6 +4072,10 @@ mod game {
                 cable_stick: Default::default(),
                 cable_ms: 0,
                 cable_watch_ms: 0,
+                drone: false,
+                drone_stick: Default::default(),
+                drone_stick_y: Default::default(),
+                drone_ms: 0,
                 pressure_states_ms: 0,
                 meter_ui: crate::ui::Meter::default(),
                 reads_seen: Vec::new(),
@@ -4025,6 +4100,7 @@ mod game {
                 hand_raw: None,
                 hand_dumped: Vec::new(),
                 melee: false,
+                interaction_presses: Default::default(),
                 pool_shot: false,
                 pool_cue: false,
                 pool_stick: Default::default(),
@@ -4134,6 +4210,40 @@ mod game {
         use core::sync::atomic::{AtomicBool, AtomicU64};
 
         static SHOP_HINTS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+        pub(super) static INTERACTIONS: crate::interaction::Hints = crate::interaction::Hints::new();
+        pub(super) static WATCH_INTERACTIONS: AtomicBool = AtomicBool::new(false);
+        static WIDGETS: host::lock::Lock<crate::prompt_widgets::Widgets> =
+            host::lock::Lock::new(crate::prompt_widgets::Widgets::new());
+
+        pub fn remember_interaction_widget(widget: usize, vtable: usize, token: &str) {
+            if INTERACTIONS.watches(token) {
+                WIDGETS.lock().remember(widget, vtable);
+            }
+        }
+
+        pub(super) fn refresh_interaction_widgets(now: u64, force: bool) {
+            static LAST_REFRESH: AtomicU64 = AtomicU64::new(0);
+            if !force && now.saturating_sub(LAST_REFRESH.load(Ordering::Relaxed)) < 50 {
+                return;
+            }
+            // Copy the addresses under the lock. Never block the UI while reading them.
+            let widgets = *WIDGETS.lock();
+            LAST_REFRESH.store(now, Ordering::Relaxed);
+            widgets.visit(host::os::read_memory, |token| INTERACTIONS.observe(token, now));
+        }
+
+        pub fn watch_interactions() -> bool {
+            WATCH_INTERACTIONS.load(Ordering::Relaxed)
+        }
+
+        pub fn note_interaction_hint(token: &str) {
+            INTERACTIONS.observe(token, sys::now_ms());
+        }
+
+        pub fn note_interaction_icons(token: &str, ring: bool) {
+            INTERACTIONS.observe_icons(token, sys::now_ms(), ring);
+        }
 
         pub(crate) fn set_shop_hints(tabs: bool, accept: bool, throttle: Option<u16>) {
             SHOP_HINTS.store(u32::from(tabs) | (u32::from(accept) << 1) | (u32::from(throttle.unwrap_or(0)) << 2), Ordering::Relaxed);

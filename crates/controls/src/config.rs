@@ -974,9 +974,13 @@ impl Config {
 
     /// What `key` does with the sections in `chain` (None: no section names it).
     pub fn lookup<'a>(&'a self, chain: &[usize], key: u16) -> Option<&'a [Target]> {
+        self.lookup_with_source(chain, key).map(|(_, targets)| targets)
+    }
+
+    pub fn lookup_with_source(&self, chain: &[usize], key: u16) -> Option<(&str, &[Target])> {
         for &i in chain {
             if let Some((_, t)) = self.sections[i].binds.iter().find(|(c, _)| *c == key) {
-                return Some(t);
+                return Some((&self.sections[i].name, t));
             }
         }
         None
@@ -1460,7 +1464,17 @@ WheelUp = SNIPER_ZOOM_IN_SECONDARY
             let has_talk = c.lookup(&c.chain(state, false), e).is_some_and(|t| t.iter().any(|t| matches!(&t.what, What::Layer(n) if n == "talk")));
             assert!(!has_talk, "{state}: no talk layer");
         }
-        let talk = c.with_layer(c.chain("car", false), "talk");
+        let g = key_code("G").unwrap();
+        let car = c.chain("car", false);
+        let confirm = c.lookup(&car, g).expect("G confirms vehicle prompts");
+        assert!(confirm.iter().any(|t| t.what == What::Key(g)), "G keeps the native horn / quick ability");
+        for action in ["INTERACT_LOCKON_POS", "INTERACT_POS"] {
+            assert!(confirm.iter().any(|t| matches!(&t.what, What::Action(n, ..) if n == action)));
+        }
+        let talk = c.with_layer(car, "talk");
+        let talk_g = c.lookup(&talk, g).expect("G in talk layer");
+        assert_eq!(talk_g.len(), 1);
+        assert_eq!(talk_g[0].what, What::Key(g));
         for k in ["Mouse1", "Mouse2"] {
             assert!(c.binds_in("talk", key_code(k).unwrap()), "{k} replies");
             assert!(c.lookup(&talk, key_code(k).unwrap()).is_some());
